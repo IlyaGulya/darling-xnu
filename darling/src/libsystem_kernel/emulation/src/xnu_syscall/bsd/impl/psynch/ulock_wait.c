@@ -10,6 +10,8 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/common/simple.h>
+#include <darling/emulation/linux_premigration/resources/dserver-ring.h>
 
 struct timespec
 {
@@ -68,6 +70,24 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
 	// the steady-state path for the post-migration libsystem_kernel image (the #else branch).
 	return ulock_wait_futex(operation, addr, value, timeout);
 #else
+	// dar-lf4b: a fork child must not drive the server-side ulock queue from its inherited lane state.
+	// Its lock words are COW-private copies, so the parent's unlock can never release it through any
+	// transport; blocking is the whole requirement (Darwin blocks too). A fork child therefore takes the
+	// host futex for the ulock family -- the pre-queue emulation behaviour -- while every other RPC still
+	// uses the child's own lane. See __dserver_ring_postfork_child_pending().
+	if (__dserver_ring_postfork_child_pending())
+	{
+		// One line per fork child: the decision is otherwise invisible, and it is what makes a child
+		// block instead of trapping on its first queue call.
+		static int fork_child_reported = 0;
+		if (!fork_child_reported) {
+			fork_child_reported = 1;
+			__simple_fprintf(2, "[ulock-forkchild] pid=%d tid=%d: fork child takes the host futex for ulock\n",
+				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid));
+		}
+		return ulock_wait_futex(operation, addr, value, timeout);
+	}
+
 	uint32_t retval = 0;
 	int ret = dserver_rpc_ulock_wait(operation, (uint64_t)(uintptr_t)addr, value, timeout, &retval);
 

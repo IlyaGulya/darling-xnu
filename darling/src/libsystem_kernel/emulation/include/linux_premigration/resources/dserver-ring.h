@@ -22,6 +22,11 @@
 // Returns true if a ring is available for this thread to use, false if it must use UDS.
 bool __dserver_ring_try_attach(void);
 
+// dar-lf4b: true while this process is a fork child that does not yet have its own lane in this image's
+// catalog. The ulock family uses it to take the host futex instead of entering the ring/plane path (whose
+// lane attach a fresh child does not survive) until the child's own lane exists. Pure local lookup.
+bool __dserver_ring_postfork_child_pending(void);
+
 // perf#30 FD-COURIER (PRODUCT): deliver ONE descriptor to the server over the process-scoped
 // SCM_RIGHTS channel and return the token that names it, or 0 when the channel cannot take it. A 0
 // return means the caller keeps its descriptor and uses the legacy transport for the WHOLE call: the
@@ -176,6 +181,7 @@ void __dserver_ring_maybe_run_d6_munmap_proof(uint32_t self_task_name);
 
 // Folded-away stubs so call sites compile to nothing extra when the feature is off.
 static inline bool __dserver_ring_try_attach(void) { return false; }
+static inline bool __dserver_ring_postfork_child_pending(void) { return false; }
 static inline int __dserver_ring_task_self_trap(uint32_t* out_port) { (void)out_port; return -1; }
 static inline int __dserver_ring_thread_self_trap(uint32_t* out_port) { (void)out_port; return -1; }
 static inline int __dserver_ring_host_self_trap(uint32_t* out_port) { (void)out_port; return -1; }

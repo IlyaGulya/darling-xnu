@@ -155,6 +155,17 @@ static uint32_t        g_lane_page_count = 0; // pages appended so far
 static uint32_t        g_lane_grow_lock = 0;  // spinlock; growth happens at most GR_LANE_MAX_PAGES times
 static int             g_lanes_exhausted_logged = 0;
 
+// dar-lf4b: a fork child must not use its parent's inherited lane state. Set by
+// __dserver_ring_postfork_reset() (which runs in the child before it returns to user code) and cleared once
+// this image's catalog holds a lane for the child's OWN tid. Until then the ulock family takes the host
+// futex rather than entering the ring/plane path -- the child's first queue call otherwise tries to take up
+// the inherited process-control lane (ATTACH_LANE, op=7), does not survive it, and traps with SIGSEGV.
+static int             g_postfork_child_pending = 0;
+
+// dar-lf4b: the PID that established this image's ring catalog. After fork the child's pid differs from the
+// inherited value, which is an independent (and reset-order-independent) fork-child signal.
+static int             g_ring_owner_pid = 0;
+
 // perf #18 D17 (dar-1il.12): GUEST-side lane stats (RECON-only; plain process-global counters bumped on
 // the slow attach path, NOT the hot publish path). Dumped to stderr once per process at clean exit when
 // DARLING_GUEST_LANE_STATS=1 (the same libc-free stderr discipline as the duplex selftest; default OFF ->
@@ -1076,6 +1087,7 @@ int __dserver_fd_courier_receive(uint64_t token) {
 }
 
 void __dserver_ring_postfork_reset(void) {
+	g_postfork_child_pending = 1;
 	__dserver_fd_courier_postfork_reset();
 	// The loader has closed all inherited ring FDs, including dyld's, before
 	// refreshing child RPC sockets. Only release mappings here: saved FD numbers
@@ -2127,6 +2139,9 @@ static gr_lane_t* gr_adopt_process_lane(int tid) {
 
 static gr_lane_t* gr_lane_for_this_thread_named(uint32_t callnum, const char* name) {
 	int tid = (int)LINUX_SYSCALL(__NR_gettid);
+	if (g_ring_owner_pid == 0) {
+		g_ring_owner_pid = (int)LINUX_SYSCALL(__NR_getpid);
+	}
 	gr_lane_t* L = gr_find_lane(tid);
 	if (L) {
 		if (L->state == 1 &&
@@ -2230,6 +2245,31 @@ static gr_lane_t* gr_lane_for_this_thread(void) {
 // gr_lane_for_this_thread; this is only the "do I have a ring?" predicate.
 bool __dserver_ring_try_attach(void) {
 	return gr_lane_for_this_thread() != 0;
+}
+
+// dar-lf4b: true for a fork child, for the whole life of that process. Pure local lookup (gr_find_lane is
+// not even consulted here), safe on a bootstrap path.
+//
+// Why STICKY and not "until the child has its own lane": MEASURED (tests/ios_ulock_fork_guest.c), the child
+// DOES attach its own lane during the fork handshake and still traps on its first ulock call -- the
+// inherited-lane/plane state is not the whole story. A fork child's lock words are COW-private copies, so
+// the parent's later unlock can never release the child through ANY transport; blocking is the whole
+// requirement (Darwin blocks too). The host futex gives exactly that, with no transport at all, and it is
+// what the pre-queue emulation used. So the child keeps the futex for ulock while every other RPC still uses
+// the child's own lane.
+//
+// Two independent detections:
+//  - g_postfork_child_pending, set by __dserver_ring_postfork_reset() in the child; and
+//  - the PID that established this catalog (g_ring_owner_pid): after fork the child's pid differs from the
+//    inherited value, which is true even if a caller reaches the ulock path without the reset having run.
+bool __dserver_ring_postfork_child_pending(void) {
+	int pid = (int)LINUX_SYSCALL(__NR_getpid);
+
+	if (g_ring_owner_pid == 0) {
+		g_ring_owner_pid = pid;
+	}
+
+	return (pid != g_ring_owner_pid) || (g_postfork_child_pending != 0);
 }
 
 // perf #18 D17 (dar-1il.12): dump this process's per-thread lane stats to stderr, ONCE, on the clean exit

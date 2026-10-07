@@ -12,6 +12,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/linux_premigration/resources/dserver-ring.h>
 
 struct timespec
 {
@@ -66,6 +67,13 @@ long sys_ulock_wait2(uint32_t operation, void* addr, uint64_t value, uint64_t ti
 	(void)value2;
 	return ulock_wait2_futex(operation, addr, value, timeout);
 #else
+	// dar-lf4b: a fork child must not use its parent's inherited lane state; see sys_ulock_wait. Until the
+	// child has its own lane, take the host futex instead of entering the ring/plane path.
+	if (__dserver_ring_postfork_child_pending())
+	{
+		return ulock_wait2_futex(operation, addr, value, timeout);
+	}
+
 	uint32_t retval = 0;
 	int ret = dserver_rpc_ulock_wait2(operation, (uint64_t)(uintptr_t)addr, value, timeout, value2, &retval);
 

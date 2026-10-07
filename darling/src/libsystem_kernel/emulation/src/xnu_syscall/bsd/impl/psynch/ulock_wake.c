@@ -11,6 +11,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/linux_premigration/resources/dserver-ring.h>
 
 // The emulation that existed before the kernel-side queue, kept as the BOOTSTRAP fallback (see
 // sys_ulock_wake below).
@@ -50,6 +51,13 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 	// remains the steady-state path for the post-migration libsystem_kernel image.
 	return ulock_wake_futex(operation, addr, wake_value);
 #else
+	// dar-lf4b: a fork child must not use its parent's inherited lane state; see sys_ulock_wait. Until the
+	// child has its own lane, take the host futex instead of entering the ring/plane path.
+	if (__dserver_ring_postfork_child_pending())
+	{
+		return ulock_wake_futex(operation, addr, wake_value);
+	}
+
 	uint32_t retval = 0;
 	int ret = dserver_rpc_ulock_wake(operation, (uint64_t)(uintptr_t)addr, wake_value, &retval);
 
