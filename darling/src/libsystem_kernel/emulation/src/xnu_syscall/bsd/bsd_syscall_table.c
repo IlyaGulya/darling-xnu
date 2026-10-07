@@ -91,6 +91,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/psynch_rw_wrlock.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/ulock_wait.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/ulock_wake.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/psynch/ulock_wait2.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/select/poll.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/select/pselect.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/select/select.h>
@@ -486,4 +487,5 @@ void* __bsd_syscall_table[600] = {
 	[517] = sys_fclonefileat,
 	[521] = sys_abort_with_payload,
 	[524] = sys_setattrlistat,
+	[544] = sys_ulock_wait2,
 };

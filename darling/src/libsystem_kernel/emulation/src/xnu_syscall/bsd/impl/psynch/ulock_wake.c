@@ -7,43 +7,75 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/ulock_wait.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
-long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
+#include <darlingserver/rpc.h>
+
+// The emulation that existed before the kernel-side queue, kept as the BOOTSTRAP fallback (see
+// sys_ulock_wake below).
+static long
+ulock_wake_futex(uint32_t operation, void* addr, uint64_t wake_value)
 {
 	int ret, op;
 
-	// char buf[100];
-	// __simple_sprintf(buf, "ulock_wake on %p", addr);
-	// lkm_call(0x1024, buf);
-
 	op = operation & XNU_UL_OPCODE_MASK;
-	if (op == XNU_UL_COMPARE_AND_WAIT || op == XNU_UL_UNFAIR_LOCK)
-	{
-		int value;
-
-		if (operation & XNU_ULF_WAKE_ALL)
-			value = INT_MAX;
-		else if (operation & XNU_ULF_WAKE_THREAD)
-			value = INT_MAX; // incorrect
-		else
-			value = 1;
-
-		ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
-			value);
-	}
-	else
+	if (op != XNU_UL_COMPARE_AND_WAIT && op != XNU_UL_UNFAIR_LOCK)
 		return -EINVAL;
+
+	int value;
+	if (operation & XNU_ULF_WAKE_ALL)
+		value = INT_MAX;
+	else if (operation & XNU_ULF_WAKE_THREAD)
+		value = INT_MAX; // incorrect
+	else
+		value = 1;
+
+	ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, value);
+
+	if (ret < 0)
+		ret = errno_linux_to_bsd(ret);
+	else
+		ret = 0; // callers of ulock_wake expect 0 on success
+
+	return ret;
+}
+
+long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
+{
+#ifdef VARIANT_DYLD
+	// PRE-MIGRATION LOADER IMAGE (dyld): see sys_ulock_wait. This image's socket hook is
+	// mach_driver_get_fd(), which aborts under the hard socket gate instead of returning an error, and
+	// ulock has no management-plane op, so the loader takes the host futex directly. The server queue
+	// remains the steady-state path for the post-migration libsystem_kernel image.
+	return ulock_wake_futex(operation, addr, wake_value);
+#else
+	uint32_t retval = 0;
+	int ret = dserver_rpc_ulock_wake(operation, (uint64_t)(uintptr_t)addr, wake_value, &retval);
+
+	if (ret == -LINUX_EINTR)
+	{
+		return -EINTR;
+	}
 
 	if (ret < 0)
 	{
-		// Return a clean negated BSD errno (no bogus 0x800 mask -- it mangled
-		// negative values; same bug as ulock_wait). See dar-gwn.6.
-		ret = errno_linux_to_bsd(ret);
-	} else {
-		// callers of ulock_wake expect it to return 0 on success
-		ret = 0;
+		// Same bootstrap reasoning as sys_ulock_wait: the server is not reachable in every phase, and a
+		// transport failure must not abort the guest. Fall back to the host futex; it is the degraded
+		// path, and the queue in the server remains the primary one.
+		return ulock_wake_futex(operation, addr, wake_value);
 	}
 
-	return ret;
+	if (ret == 0)
+	{
+		// On success ulock_wake returns 0; with ULF_NO_ERRNO an error is
+		// instead reported as a raw negated errno in *retval (as in
+		// ulock_wait).
+		return (int32_t)retval;
+	}
+
+	// A genuine errno (EINVAL, ENOENT, ESRCH, ...). Return the negated BSD
+	// errno so the generated syscall wrapper routes it through cerror.
+	return -ret;
+#endif
 }

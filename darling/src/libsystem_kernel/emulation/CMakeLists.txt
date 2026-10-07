@@ -215,6 +215,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/psynch/psynch_rw_unlock.c
 	src/xnu_syscall/bsd/impl/psynch/psynch_rw_wrlock.c
 	src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+	src/xnu_syscall/bsd/impl/psynch/ulock_wait2.c
 	src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
 	src/xnu_syscall/bsd/impl/select/poll.c
 	src/xnu_syscall/bsd/impl/select/pselect.c

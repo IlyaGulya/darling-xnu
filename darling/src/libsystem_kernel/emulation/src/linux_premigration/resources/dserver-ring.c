@@ -3329,6 +3329,12 @@ static int gr_callnum_is_blocking_family(uint32_t callnum) {
 		case 61u:  // semaphore_wait_signal
 		case 62u:  // semaphore_timedwait
 		case 63u:  // semaphore_timedwait_signal
+		// dar-lf4b: the ulock WAITS are BLOCKING (see rpc-supplement.h). Their
+		// callnums are named rather than numeric so this stays in step with the
+		// generated call table. ulock_wake is SIMPLE_C2S and is deliberately not
+		// listed.
+		case dserver_callnum_ulock_wait:
+		case dserver_callnum_ulock_wait2:
 			return 1;
 		default:
 			return 0;
