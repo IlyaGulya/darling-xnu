@@ -3375,6 +3375,7 @@ static int gr_callnum_is_blocking_family(uint32_t callnum) {
 		// listed.
 		case dserver_callnum_ulock_wait:
 		case dserver_callnum_ulock_wait2:
+		case dserver_callnum_ulock_wake:
 			return 1;
 		default:
 			return 0;

@@ -11,6 +11,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/common/simple.h>
 #include <darling/emulation/linux_premigration/resources/dserver-ring.h>
 
 // The emulation that existed before the kernel-side queue, kept as the BOOTSTRAP fallback (see
@@ -71,6 +72,16 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 		// Same bootstrap reasoning as sys_ulock_wait: the server is not reachable in every phase, and a
 		// transport failure must not abort the guest. Fall back to the host futex; it is the degraded
 		// path, and the queue in the server remains the primary one.
+		//
+		// dar-lf4b diagnostic (bounded): this is the one path where a wake does NOT reach the server, so
+		// a waiter parked in the server-side queue cannot be released by this call. If it fires in a
+		// contended run, it is a stranded-waiter source.
+		static int wake_fallback_reported = 0;
+		if (wake_fallback_reported < 8) {
+			++wake_fallback_reported;
+			__simple_fprintf(2, "[ulock-wake-fallback] pid=%d tid=%d ret=%d\n",
+				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), ret);
+		}
 		return ulock_wake_futex(operation, addr, wake_value);
 	}
 
