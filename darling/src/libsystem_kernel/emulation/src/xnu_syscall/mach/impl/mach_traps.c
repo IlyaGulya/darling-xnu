@@ -680,7 +680,24 @@ kern_return_t _kernelrpc_mach_port_destroy_trap_impl(
 				mach_port_name_t name
 )
 {
-	int code = dserver_rpc_mach_port_destruct(target, name, 0, 0);
+	int code = -1;
+	int planeStatus = -1;
+	// perf#30 (directive section 2, doc section 111): the same class as mach_port_destruct -- an early Mach port
+	// operation whose home is the process MANAGEMENT PLANE. This call site was the one member of that family left
+	// on the retired per-thread socket, so it aborted the guest on the hard socket gate. The plane carries it
+	// through the EXISTING MACH_PORT_DESTRUCT op with srdelta=0/guard=0, which is exactly what the datagram
+	// fallback below already sent -- only the transport changes, never the semantics.
+	{
+		uint64_t reply0 = 0;
+		planeStatus = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_MACH_PORT_DESTRUCT,
+			(uint64_t)target, (uint64_t)name, 0, 0, &reply0, 0);
+		if (planeStatus != -1) {
+			code = planeStatus;
+		}
+	}
+	if (planeStatus == -1) {
+		code = dserver_rpc_mach_port_destruct(target, name, 0, 0);
+	}
 
 	if (code < 0) {
 		__simple_printf("mach_port_destroy failed (internally): %d\n", code);
@@ -1124,7 +1141,34 @@ kern_return_t _kernelrpc_mach_port_get_attributes_impl(
 	mach_msg_type_number_t* port_info_outCnt
 )
 {
-	int code = dserver_rpc_mach_port_get_attributes(target, name, flavor, port_info_out, port_info_outCnt);
+	int code = -1;
+	int planeStatus = -1;
+	// perf#30 (directive sections 2/112, doc section 206): early Mach port operation -- the process MANAGEMENT
+	// PLANE is its home, exactly like the rest of the early Mach-port family already there (type 22u, mod_refs
+	// 21u, allocate 16u, insert_right 20u, move_member 13u, construct 14u, destruct 15u, extract_member 17u,
+	// insert_member 19u, guard 18u, unguard 23u, request_notification 28u). MEASURED: routed through the retired
+	// per-thread socket this is the FIRST event in `clang --version`'s log --
+	// `[rpc-socket-DENIED] call=mach_port_get_attributes ... denied=1` -> -32 -> SIGABRT. The server runs the
+	// ORDINARY Call, so the semantics exist once (section 15). target/name travel packed into one payload word;
+	// `port_info_out` and `port_info_outCnt` are OUT (the count is IN/OUT) and travel as the GUEST ADDRESSES the
+	// Call writes through writeMemory. Only `planeStatus == -1` (nothing published) falls back to the datagram.
+	{
+		uint64_t reply0 = 0;
+		planeStatus = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_MACH_PORT_GET_ATTRIBUTES,
+			((uint64_t)(uint32_t)target) | (((uint64_t)(uint32_t)name) << 32),
+			(uint64_t)(uint32_t)flavor,
+			(uint64_t)(uintptr_t)port_info_out,
+			(uint64_t)(uintptr_t)port_info_outCnt, &reply0, 0);
+		if (planeStatus != -1) {
+			// `planeStatus` IS the trap's reply code (the server publishes it as reply_status, the same
+			// value the datagram path returns), so a failed flavor/name keeps its kern_return_t instead
+			// of looking like success. reply_payload[0] stays reserved for payload-carrying ops.
+			code = planeStatus;
+		}
+	}
+	if (planeStatus == -1) {
+		code = dserver_rpc_mach_port_get_attributes(target, name, flavor, port_info_out, port_info_outCnt);
+	}
 
 	if (code < 0) {
 		__simple_printf("mach_port_get_attributes failed (internally): %d\n", code);
@@ -1328,6 +1372,18 @@ kern_return_t mach_generate_activity_id_impl(mach_port_name_t task, int i, uint6
 mach_port_name_t mk_timer_create_impl(void)
 {
 	unsigned int port_name;
+	// perf#30 (directive section 2): the mk_timer family had no ring route and no plane op, so it fell to the
+	// retired per-thread socket. Here that failure was swallowed into MACH_PORT_NULL -- a silently broken timer
+	// rather than a loud one. The process MANAGEMENT PLANE is its home and the minted name arrives in
+	// reply_payload[0], the same convention thread_self_trap uses. Only a pre-publish miss falls through.
+	{
+		uint64_t planeReply0 = 0, planeReply1 = 0;
+		int planeStatus = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_MK_TIMER_CREATE,
+			0, 0, 0, 0, &planeReply0, &planeReply1);
+		if (planeStatus != -1) {
+			return (mach_port_name_t)(planeReply0 & 0xffffffffu);
+		}
+	}
 	if (dserver_rpc_mk_timer_create(&port_name) < 0) {
 		port_name = MACH_PORT_NULL;
 	}
@@ -1336,7 +1392,22 @@ mach_port_name_t mk_timer_create_impl(void)
 
 kern_return_t mk_timer_destroy_impl(mach_port_name_t name)
 {
-	int code = dserver_rpc_mk_timer_destroy(name);
+	int code = -1;
+	int planeStatus = -1;
+	// perf#30 (directive section 2): ordinary guest code reaches this and it had no ring route and no plane op,
+	// so it ABORTED the guest on the hard socket gate. The management plane is its home; the server runs the
+	// ORDINARY Call, so the semantics exist once.
+	{
+		uint64_t reply0 = 0;
+		planeStatus = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_MK_TIMER_DESTROY,
+			(uint64_t)(uint32_t)name, 0, 0, 0, &reply0, 0);
+		if (planeStatus != -1) {
+			code = planeStatus;
+		}
+	}
+	if (planeStatus == -1) {
+		code = dserver_rpc_mk_timer_destroy(name);
+	}
 
 	if (code < 0) {
 		__simple_printf("mk_timer_destroy failed (internally): %d\n", code);
@@ -1348,7 +1419,21 @@ kern_return_t mk_timer_destroy_impl(mach_port_name_t name)
 
 kern_return_t mk_timer_arm_impl(mach_port_name_t name, uint64_t expire_time)
 {
-	int code = dserver_rpc_mk_timer_arm(name, expire_time);
+	int code = -1;
+	int planeStatus = -1;
+	// perf#30 (directive section 2): same class as mk_timer_destroy -- no ring route, no plane op, guest abort.
+	// name + expire_time fill the payload words.
+	{
+		uint64_t reply0 = 0;
+		planeStatus = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_MK_TIMER_ARM,
+			(uint64_t)(uint32_t)name, expire_time, 0, 0, &reply0, 0);
+		if (planeStatus != -1) {
+			code = planeStatus;
+		}
+	}
+	if (planeStatus == -1) {
+		code = dserver_rpc_mk_timer_arm(name, expire_time);
+	}
 
 	if (code < 0) {
 		__simple_printf("mk_timer_arm failed (internally): %d\n", code);
@@ -1360,7 +1445,21 @@ kern_return_t mk_timer_arm_impl(mach_port_name_t name, uint64_t expire_time)
 
 kern_return_t mk_timer_cancel_impl(mach_port_name_t name, uint64_t *result_time)
 {
-	int code = dserver_rpc_mk_timer_cancel(name, result_time);
+	int code = -1;
+	int planeStatus = -1;
+	// perf#30 (directive section 2): same class as mk_timer_destroy -- no ring route, no plane op, guest abort.
+	// `result_time` is an OUT parameter and travels as the GUEST ADDRESS the ordinary Call writes through.
+	{
+		uint64_t reply0 = 0;
+		planeStatus = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_MK_TIMER_CANCEL,
+			(uint64_t)(uint32_t)name, (uint64_t)(uintptr_t)result_time, 0, 0, &reply0, 0);
+		if (planeStatus != -1) {
+			code = planeStatus;
+		}
+	}
+	if (planeStatus == -1) {
+		code = dserver_rpc_mk_timer_cancel(name, result_time);
+	}
 
 	if (code < 0) {
 		__simple_printf("mk_timer_cancel failed (internally): %d\n", code);
