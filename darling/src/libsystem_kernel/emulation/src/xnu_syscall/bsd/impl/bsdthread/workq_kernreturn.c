@@ -66,6 +66,17 @@ static os_unfair_lock workq_parked_lock = OS_UNFAIR_LOCK_INIT;
 static int workq_parked[WQ_MAX_THREADS];
 static int workq_parked_prio[WQ_MAX_THREADS];
 
+/* Diagnostic instrumentation, same bounded marker family as [tc-workq]/[tc-tramp]
+ * below. The park/request/return protocol had no line on the ENTRY side and none
+ * on the REUSE side (that print is commented out), so a guest that stops handing
+ * kevents to an idle worker is indistinguishable from one that never asked, and a
+ * worker that parks is indistinguishable from one that was never woken. Each site
+ * speaks at most WQ_TRACE_LIMIT times so a hot path cannot flood the run log. */
+#define WQ_TRACE_LIMIT 40
+#define WQ_TRACE(n) (++(n) <= WQ_TRACE_LIMIT)
+static int wq_trace_entry, wq_trace_reuse, wq_trace_park, wq_trace_kevret;
+extern int getpid(void);
+
 TAILQ_HEAD(tailhead, parked_thread) workq_parked_head = TAILQ_HEAD_INITIALIZER(workq_parked_head);
 
 struct parked_thread
@@ -121,6 +132,8 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 	// __simple_printf("workq_kernreturn: 0x%x, %p, 0x%x, 0x%x\n", options, item, affinity, prio);
 
 	// item is only used with WQOPS_QUEUE_ADD
+	if (WQ_TRACE(wq_trace_entry))
+		__simple_printf("[tc-wq op=0x%x aff=%d pid=%d]\n", options, affinity, (int)getpid());
 	switch (options)
 	{
 		case WQOPS_THREAD_KEVENT_RETURN:
@@ -129,6 +142,9 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			int nkevents = affinity;
 			
 			// __simple_printf("kevent return, obj=%p, nkevents=%d\n", wq_event, nkevents);
+			if (WQ_TRACE(wq_trace_kevret))
+				__simple_printf("[tc-wq-kevret nkev=%d pend=%d pid=%d]\n",
+					nkevents, wq_event_pending != NULL, (int)getpid());
 
 			if (wq_event_pending != NULL)
 			{
@@ -177,6 +193,8 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 
 			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
 			// and wakes us up
+			if (WQ_TRACE(wq_trace_park))
+				__simple_printf("[tc-wq-park pid=%d]\n", (int)getpid());
 			if (!sem_down(&me.sem, 15))
 			{
 				// Make sure we haven't just been woken up before locking the queue
@@ -255,6 +273,8 @@ resume_thread: // we want the thread to resume, but it might be just to die
 
 					// Resume an existing thread
 					// __simple_printf("Resuming thread %d\n", id);
+					if (WQ_TRACE(wq_trace_reuse))
+						__simple_printf("[tc-wq-reuse prio=%d pid=%d]\n", prio, (int)getpid());
 
 					thread->flags = flags;
 					thread->event = wq_event;
