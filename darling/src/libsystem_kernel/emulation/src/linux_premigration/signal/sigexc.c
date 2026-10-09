@@ -278,6 +278,13 @@ void darling_sigexc_self(void)
 		sa.sa_sigaction = (linux_sig_handler*) sigexc_handler;
 		sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
 		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
+		// FLAGS AND RESTORER WERE NEVER INITIALISED HERE, which the disassembly of the deployed
+		// binary confirmed (stores only to the handler and the mask, nothing between them). The
+		// kernel reads the whole sigaction struct, so garbage in these fields took effect: a
+		// random SA_RESETHAND/SA_NODEFER or a bogus restorer changes how every signal this
+		// process receives is delivered. The RT-signal path below already sets them; do the same.
+		sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
+		sa.sa_restorer = sig_restorer;
 
 		LINUX_SYSCALL(__NR_rt_sigaction, i,
 				&sa, NULL,
