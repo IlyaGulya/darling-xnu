@@ -9,7 +9,7 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/common/guarded/table.h>
 
-extern void kqueue_dup(int oldfd, int newfd);
+extern void kqueue_dup(int oldfd, int newfd) WEAK_IMPORT;
 
 long sys_dup2(int fd_from, int fd_to)
 {
@@ -31,7 +31,7 @@ long sys_dup2(int fd_from, int fd_to)
 	#endif
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
-	else
+	else if (kqueue_dup)
 		kqueue_dup(fd_from, fd_to);
 
 	return ret;

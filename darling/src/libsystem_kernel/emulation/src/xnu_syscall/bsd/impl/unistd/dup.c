@@ -9,9 +9,7 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #endif
 
-__attribute__((weak))
-__attribute__((visibility("default")))
-void kqueue_dup(int oldfd, int newfd) { }
+void WEAK_IMPORT kqueue_dup(int oldfd, int newfd);
 
 long sys_dup(int fd)
 {
@@ -31,7 +29,8 @@ long sys_dup(int fd)
 			return errno_linux_to_bsd(state_ret);
 		}
 	#endif
-		kqueue_dup(fd, ret);
+		if (kqueue_dup)
+			kqueue_dup(fd, ret);
 	}
 
 	return ret;

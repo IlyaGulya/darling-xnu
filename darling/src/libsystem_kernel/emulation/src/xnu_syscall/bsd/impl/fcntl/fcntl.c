@@ -29,7 +29,7 @@ int oflags_linux_to_bsd(int flags);
 extern int sprintf(char *str, const char *format, ...);
 long sys_readlink(const char* path, char* buf, unsigned long bsize);
 
-extern void kqueue_dup(int oldfd, int newfd);
+extern void kqueue_dup(int oldfd, int newfd) WEAK_IMPORT;
 
 static short int flock_type_linux_to_bsd(short int linux) {
 	switch (linux) {
@@ -151,7 +151,8 @@ long sys_fcntl_nocancel(int fd, int cmd, long arg)
 		} break;
 		case F_DUPFD:
 		case F_DUPFD_CLOEXEC:
-			kqueue_dup(fd, ret);
+			if (kqueue_dup)
+				kqueue_dup(fd, ret);
 			break;
 	}
 

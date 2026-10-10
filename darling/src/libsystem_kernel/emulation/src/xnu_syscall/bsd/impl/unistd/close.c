@@ -11,13 +11,9 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #endif
 
-__attribute__((weak))
-__attribute__((visibility("default")))
-int kqueue_close(int kq) { return 0; }
+int WEAK_IMPORT kqueue_close(int kq);
 
-__attribute__((weak))
-__attribute__((visibility("default")))
-void kqueue_closed_fd(int fd) {}
+void WEAK_IMPORT kqueue_closed_fd(int fd);
 
 long sys_close(int fd)
 {
@@ -36,7 +32,7 @@ long sys_close_nocancel(int fd)
 		return 0;
 	}
 
-	if (kqueue_close(fd)) {
+	if (kqueue_close && kqueue_close(fd)) {
 		// this FD belongs to libkqueue and it will take care of closing it
 		return 0;
 	}
@@ -49,7 +45,7 @@ long sys_close_nocancel(int fd)
 	ret = LINUX_SYSCALL1(__NR_close, fd);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
-	else
+	else if (kqueue_closed_fd)
 		kqueue_closed_fd(fd);
 
 	return ret;
