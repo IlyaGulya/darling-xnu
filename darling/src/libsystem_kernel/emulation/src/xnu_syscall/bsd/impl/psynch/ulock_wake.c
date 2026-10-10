@@ -87,6 +87,25 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 
 	if (ret == 0)
 	{
+		/*
+		 * ALSO RING THE HOST FUTEX, BECAUSE A WAIT MAY HAVE PARKED THERE INSTEAD.
+		 *
+		 * The pair is undecided at wait time: sys_ulock_wait parks on the server queue when the RPC
+		 * reaches the server and on the host futex when it does not (transport failure), and this call
+		 * has no way to know which of the two a given word used. A wake that only rings the server
+		 * queue therefore leaves a fallback waiter parked forever -- the measured stranded waiter:
+		 * `ld` hung with its main thread in futex_wait_queue (Linux syscall 202) on a word holding 29,
+		 * while the wake for that word took the server path and reported success, and the run never
+		 * finished.
+		 *
+		 * A futex wake is safe here in exactly the way a lost wake is not: it is matched on the address
+		 * and the wait count, it is a no-op when nobody is parked on that address, and every ulock wait
+		 * in the tree is a re-check loop, so a wake a partially-parked word did not need costs one
+		 * futex syscall and wakes nothing incorrectly. The server queue stays the primary path; this
+		 * call only makes the fallback queue reachable by a wake that did reach the server.
+		 */
+		(void)ulock_wake_futex(operation, addr, wake_value);
+
 		// On success ulock_wake returns 0; with ULF_NO_ERRNO an error is
 		// instead reported as a raw negated errno in *retval (as in
 		// ulock_wait).
