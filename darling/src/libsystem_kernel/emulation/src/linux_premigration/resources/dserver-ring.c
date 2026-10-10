@@ -215,6 +215,65 @@ int __dserver_ring_environ_has(const char* key, __SIZE_TYPE__ keylen);
 // Reads a POSITIVE DECIMAL value for `prefix` (e.g. "FOO=") from /proc/self/environ; returns `defl` if
 // unset/zero/garbage. Same libc-free scan discipline as gr_environ_has.
 static int gr_environ_int(const char* prefix, __SIZE_TYPE__ plen, int defl);
+
+// perf#30 OPERATION LEDGER (guest end). ONE sink and ONE publish wrapper for every ledger point; this
+// file owns NO point description -- the labels and the line format come from rpc-supplement.h's
+// DSERVER_LEDGER_POINTS (the single registry). The gate is the LOADER's: mldr snapshots
+// DARLING_OP_LEDGER / DARLING_OP_LEDGER_MAX from this process's exec-time environment and hands the
+// limit to every image through one appended elfcall (0 = off), so the transport path never reads an
+// environment file of its own. An enabled run stops at that limit, so it cannot flood or perturb the
+// transport; disabled, each call costs one cached load. They are scoped to the ring-eligible
+// class (SIMPLE_C2S, which includes the BLOCKING family this ledger exists for), because an op that is
+// not on a lane has no seq to key on. The one exception is the refusal label (guest_no_lane): it must
+// be visible for the op that never published at all. Raw write(2) to fd 2 via __simple_fprintf, like
+// every other guest diagnostic. To remove: delete this block, gr_ople_publish(), and every call site
+// (all contain the token `ople`).
+static void gr_ople_emit(int point, uint32_t callnum, uint32_t seq, const char* reason, int32_t code) {
+	// The gate is the LOADER's decision, snapshotted from this process's exec-time environment before any
+	// guest code ran. It must NOT be recomputed here: the transport path may not scan the environment --
+	// MEASURED 2026-10-10, a /proc/self/environ scan at the first ring publish dereferenced NULL and
+	// killed the guest, which the boot smoke could only report as an unbootable chain. One release/acquire
+	// pair publishes the immutable value to every other thread's first call.
+	static uint32_t limit = 0;
+	static int loaded = 0;
+	static int announced = 0;
+	static uint64_t emitted = 0;
+	if (!__atomic_load_n(&loaded, __ATOMIC_ACQUIRE)) {
+		uint32_t value = __dserver_op_ledger_limit();
+		__atomic_store_n(&limit, value, __ATOMIC_RELAXED);
+		__atomic_store_n(&loaded, 1, __ATOMIC_RELEASE);
+		if (value > 0 && __atomic_exchange_n(&announced, 1, __ATOMIC_ACQ_REL) == 0) {
+			// An enabled run must SAY SO, even before its first in-scope operation: a silent ledger is
+			// indistinguishable from one whose gate never armed.
+			__simple_fprintf(2, "[ople armed limit=%u source=loader-envp pid=%d tid=%d]\n",
+			                 (unsigned)value, (int)LINUX_SYSCALL(__NR_getpid),
+			                 (int)LINUX_SYSCALL(__NR_gettid));
+		}
+	}
+	if (__atomic_load_n(&limit, __ATOMIC_RELAXED) == 0) {
+		return;
+	}
+	if (point != DSERVER_LEDGER_POINT_guest_no_lane &&
+	    (dserver_ring_op_class(callnum) & DSERVER_RING_CLASS_SIMPLE_C2S) == 0u) {
+		return;
+	}
+	if (__atomic_fetch_add(&emitted, 1u, __ATOMIC_RELAXED) >= (uint64_t)limit) {
+		return;
+	}
+	__simple_fprintf(2, DSERVER_LEDGER_LINE_FMT,
+	                 (long long)LINUX_SYSCALL(__NR_gettid), (unsigned)seq,
+	                 dserver_ledger_point_label(point),
+	                 dserver_callnum_to_string((dserver_callnum_t)callnum),
+	                 reason ? reason : "-", (int)code);
+}
+
+// The shared publish+record step: every lane publication goes through it, so point (1) has exactly one
+// definition and every helper records the same (callnum, seq) the server will read back.
+static void gr_ople_publish(dserver_ring_t* c2s, const dserver_ring_slot_t* req) {
+	dserver_ring_producer_publish(c2s);
+	gr_ople_emit(DSERVER_LEDGER_POINT_guest_publish, req->callnum, req->seq, 0, 0);
+}
+
 static int gr_trace_enabled(void); // defined with the recon hatches below
 // perf#27: the per-op transport trace. It used to be UNCONDITIONAL, which put an fprintf-equivalent
 // (a full guest write syscall, through the server, per line) inside the transport hot path: measured logs
@@ -1982,6 +2041,14 @@ static int gr_urs_reason_for_miss(int tid) {
 	if (active != 1u) return GR_URS_LANE_NOT_ACTIVE;
 	return GR_URS_LANE_NOT_ACTIVE; // attached-but-unspecified: treat conservatively
 }
+
+// perf#30 OPERATION LEDGER: point (1)'s NEGATIVE form, in ONE place for every hand-written lane helper.
+// `reason` is the same GR_URS_* token the [dring-uds-reason] census uses, computed from THIS thread's
+// lane table; seq=0 is what marks "never published" (see DSERVER_LEDGER_POINTS).
+static void gr_ople_no_lane(uint32_t callnum) {
+	gr_ople_emit(DSERVER_LEDGER_POINT_guest_no_lane, callnum, 0u,
+	             gr_urs_name(gr_urs_reason_for_miss((int)LINUX_SYSCALL(__NR_gettid))), 0);
+}
 static void gr_urs_note(uint32_t callnum, const char* name, int reason, gr_lane_t* lane) {
 	if (reason < 0 || reason >= GR_URS_COUNT) reason = GR_URS_OTHER;
 	__atomic_fetch_add(&gr_urs_counts[reason], 1u, __ATOMIC_RELAXED);
@@ -2473,6 +2540,7 @@ static gr_wait_result_t gr_wait_reply(gr_lane_t* L) {
 static int gr_port_trap(uint32_t callnum, uint32_t* out_port) {
 	gr_lane_t* L = gr_lane_for_this_thread_named((uint32_t)callnum, "gr_port_trap");
 	if (!L) {
+		gr_ople_no_lane(callnum);
 		return -1; // no ring for this thread -> UDS fallback (reason counted at the lookup)
 	}
 
@@ -2495,7 +2563,7 @@ static int gr_port_trap(uint32_t callnum, uint32_t* out_port) {
 	req->arena_off = 0;
 	req->arena_len = 0;
 	req->flags = 0;
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 
 	gr_wake_server(L);
 
@@ -2525,6 +2593,9 @@ static int gr_port_trap(uint32_t callnum, uint32_t* out_port) {
 				rc = 0;
 			} // any server error after publication remains KERN_FAILURE, never a retry sentinel
 		}
+	}
+	if (rc == 0) {
+		gr_ople_emit(DSERVER_LEDGER_POINT_guest_reply, callnum, seq, "-", 0);
 	}
 	dserver_ring_consumer_advance(gr_s2c(L));
 #ifdef DARLING_RING_PHASE_PROF
@@ -2576,6 +2647,7 @@ int __dserver_ring_mach_reply_port(uint32_t* out_port) {
 static int gr_body_trap(uint32_t callnum, const void* body, uint32_t bodylen, int* out_code) {
 	gr_lane_t* L = gr_lane_for_this_thread_named((uint32_t)callnum, "gr_body_trap");
 	if (!L) {
+		gr_ople_no_lane(callnum);
 		return -1; // no ring for this thread -> UDS fallback (reason counted at the lookup)
 	}
 
@@ -2602,7 +2674,7 @@ static int gr_body_trap(uint32_t callnum, const void* body, uint32_t bodylen, in
 	if (bodylen > 0) {
 		memcpy((char*)req + sizeof(dserver_ring_slot_t), body, bodylen);
 	}
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 
 	gr_wake_server(L);
 
@@ -2630,6 +2702,9 @@ static int gr_body_trap(uint32_t callnum, const void* body, uint32_t bodylen, in
 			if (out_code) *out_code = rh->code;
 			rc = 0; // valid ring round-trip
 		}
+	}
+	if (rc == 0) {
+		gr_ople_emit(DSERVER_LEDGER_POINT_guest_reply, callnum, seq, "-", (int)(out_code ? *out_code : 0));
 	}
 	dserver_ring_consumer_advance(gr_s2c(L));
 #ifdef DARLING_RING_PHASE_PROF
@@ -2661,6 +2736,7 @@ static int gr_full_trap(uint32_t callnum, const void* body, uint32_t bodylen,
                         void* reply_out, uint32_t replylen, uint32_t wirelen, int* out_code) {
 	gr_lane_t* L = gr_lane_for_this_thread_named((uint32_t)callnum, "gr_full_trap");
 	if (!L) {
+		gr_ople_no_lane(callnum);
 		return -1; // no ring for this thread -> UDS fallback (reason counted at the lookup)
 	}
 
@@ -2687,7 +2763,7 @@ static int gr_full_trap(uint32_t callnum, const void* body, uint32_t bodylen,
 	if (bodylen > 0) {
 		memcpy((char*)req + sizeof(dserver_ring_slot_t), body, bodylen);
 	}
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 
 	gr_wake_server(L);
 
@@ -2719,6 +2795,9 @@ static int gr_full_trap(uint32_t callnum, const void* body, uint32_t bodylen,
 			}
 			rc = 0; // valid ring round-trip
 		}
+	}
+	if (rc == 0) {
+		gr_ople_emit(DSERVER_LEDGER_POINT_guest_reply, callnum, seq, "-", (int)(out_code ? *out_code : 0));
 	}
 	dserver_ring_consumer_advance(gr_s2c(L));
 #ifdef DARLING_RING_PHASE_PROF
@@ -3424,6 +3503,10 @@ int __dserver_ring_try_generated_rpc(uint32_t callnum, const void* req_body, uin
 			__atomic_fetch_add(&g_stat_nonfd_uds_violation, 1u, __ATOMIC_RELAXED);
 		}
 		gr_urs_note(callnum, "generated", gr_urs_reason_for_miss(vtid), 0);
+		// perf#30 OPERATION LEDGER point (1) NOT taken: this operation will not use a lane, so it never
+		// gets a seq -- seq=0 is what makes "never published at all" distinguishable from "published but
+		// the reply never came".
+		gr_ople_no_lane(callnum);
 		return GR_RING_TRY_NOT_TAKEN; // pre-publish miss (no lane / does not fit): datagram is safe
 	}
 	if (out_code) {
@@ -3794,7 +3877,7 @@ int __dserver_ring_duplex_selftest(uint32_t arg, uint32_t* out_result) {
 	req->arena_len = 0;
 	req->flags = 0;
 	memcpy((char*)req + sizeof(dserver_ring_slot_t), &arg, sizeof(arg));
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 	gr_wake_server(L);
 
 	gr_wait_result_t wait = gr_duplex_wait_reply(L);
@@ -4001,7 +4084,7 @@ static int gr_duplex_round_trip(uint32_t callnum, const char* what, uint32_t cap
 	req->arena_len = 0;
 	req->flags = 0;
 	memcpy((char*)req + sizeof(dserver_ring_slot_t), body, bodyLen);
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 	gr_wake_server(L);
 
 	gr_wait_result_t wait = gr_duplex_wait_reply(L);
@@ -4081,7 +4164,7 @@ int __dserver_ring_mach_port_deallocate_duplex(uint32_t target, uint32_t name, i
 	req->arena_len = 0;
 	req->flags = 0;
 	memcpy((char*)req + sizeof(dserver_ring_slot_t), &body, sizeof(body));
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 	gr_wake_server(L);
 
 	// wait for the parent's FINAL reply, pumping any munmap S2C upcalls on THIS thread meanwhile.
@@ -4233,7 +4316,7 @@ int __dserver_ring_mach_vm_deallocate_duplex(uint32_t target, uint64_t address, 
 	req->arena_len = 0;
 	req->flags = 0;
 	memcpy((char*)req + sizeof(dserver_ring_slot_t), &body, sizeof(body));
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 	gr_wake_server(L);
 
 	// wait for the parent's FINAL reply, pumping any munmap S2C upcalls on THIS thread meanwhile.
@@ -4534,7 +4617,7 @@ int __dserver_ring_mach_msg_overwrite(void* msg, int32_t option, uint32_t send_s
 	req->arena_len = 0;
 	req->flags = 0;
 	memcpy((char*)req + sizeof(dserver_ring_slot_t), &body, sizeof(body));
-	dserver_ring_producer_publish(c2s);
+	gr_ople_publish(c2s, req);
 	gr_machmsg_published++;
 	__dserver_ring_proc_event("request", "RING", L->slot_index, seq,
 	                          (uint32_t)dserver_callnum_mach_msg_overwrite);

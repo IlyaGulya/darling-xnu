@@ -68,6 +68,13 @@ void __dserver_close_process_lifetime_pipe(int fd);
 void* __dserver_ring_lane_registry(void);
 int __dserver_ring_lane_slots(void);
 
+// perf#30 OPERATION LEDGER: the loader's immutable, process-wide ledger limit (0 = off), snapshotted from
+// this process's exec-time environment before any guest code ran. Reading the environment here instead is
+// what killed the guest (MEASURED 2026-10-10: SIGSEGV at addr 0x0 at the first ring publish), so the
+// transport path must only read this value. A NULL function pointer means an older loader, and the caller
+// then keeps the ledger off rather than guessing.
+uint32_t __dserver_op_ledger_limit(void);
+
 CPP_EXTERN_END
 
 #endif // _ELFCALLS_WRAPPER_H

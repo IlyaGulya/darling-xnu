@@ -139,6 +139,16 @@ void* __dserver_process_control_page(void) {
 	return elfcalls()->dserver_process_control_page();
 };
 
+// perf#30 OPERATION LEDGER: the loader's immutable ledger limit (see the header). An older loader has no
+// such elfcall, and the ledger then stays OFF: a NULL slot must never be called, and it must not be
+// guessed around either.
+uint32_t __dserver_op_ledger_limit(void) {
+	if (elfcalls()->dserver_op_ledger_limit == NULL) {
+		return 0;
+	}
+	return elfcalls()->dserver_op_ledger_limit();
+};
+
 int __dserver_process_socket(void) {
 	return elfcalls()->dserver_process_socket();
 };
