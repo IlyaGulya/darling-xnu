@@ -68,6 +68,20 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
 	// pthread_canceled/pthread_kill/thread_self_trap, ulock has no management-plane op to move to, so
 	// the loader decides the phase LOCALLY and takes the host futex directly. The server queue remains
 	// the steady-state path for the post-migration libsystem_kernel image (the #else branch).
+	//
+	// THIS PATH IS OTHERWISE INVISIBLE, and that matters: a wait here parks on the HOST futex while the
+	// post-migration image parks in the SERVER queue, so a wait and its paired wake can land on different
+	// queues and strand. Bounded (per image) so a contended run cannot flood; the word address is what
+	// lets a wait and a wake be matched by hand.
+	{
+		static int dyld_ulock_reported = 0;
+		if (dyld_ulock_reported < 16) {
+			++dyld_ulock_reported;
+			__simple_fprintf(2, "[ulock-dyld op=wait pid=%d tid=%d addr=%p value=%llu]\n",
+			                 (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid),
+			                 addr, (unsigned long long)value);
+		}
+	}
 	return ulock_wait_futex(operation, addr, value, timeout);
 #else
 	// dar-lf4b: a fork child must not drive the server-side ulock queue from its inherited lane state.

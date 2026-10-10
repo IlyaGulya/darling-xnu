@@ -50,6 +50,19 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 	// mach_driver_get_fd(), which aborts under the hard socket gate instead of returning an error, and
 	// ulock has no management-plane op, so the loader takes the host futex directly. The server queue
 	// remains the steady-state path for the post-migration libsystem_kernel image.
+	//
+	// THIS PATH IS OTHERWISE INVISIBLE, and that is the point of logging it: this wake rings the HOST
+	// futex only, so it can never release a waiter parked in the SERVER queue. Bounded (per image); the
+	// word address is what lets a wait and a wake be matched by hand.
+	{
+		static int dyld_ulock_reported = 0;
+		if (dyld_ulock_reported < 16) {
+			++dyld_ulock_reported;
+			__simple_fprintf(2, "[ulock-dyld op=wake pid=%d tid=%d addr=%p wake=%llu]\n",
+			                 (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid),
+			                 addr, (unsigned long long)wake_value);
+		}
+	}
 	return ulock_wake_futex(operation, addr, wake_value);
 #else
 	// dar-lf4b: a fork child must not use its parent's inherited lane state; see sys_ulock_wait. Until the
