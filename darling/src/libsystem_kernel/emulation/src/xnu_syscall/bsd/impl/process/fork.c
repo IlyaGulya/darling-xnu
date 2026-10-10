@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/fork_locks.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
@@ -45,6 +46,11 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 {
 	int ret;
 	int wdfd = get_perthread_wd();
+	// The emulation's bookkeeping locks are real now, so neither side may inherit one held. Acquire before
+	// the loader prepares and before the raw fork; release below on every path.
+	darling_audit_bookkeeping_prefork_prepare();
+	darling_savedref_bookkeeping_prefork_prepare();
+	darling_workq_bookkeeping_prefork_prepare();
 	__mldr_prefork_prepare();
 
 	if (pidfd != NULL) {
@@ -65,6 +71,9 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 	}
 	if (ret != 0) {
 		__mldr_postfork_parent();
+		darling_workq_bookkeeping_prefork_release();
+		darling_savedref_bookkeeping_prefork_release();
+		darling_audit_bookkeeping_prefork_release();
 	}
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
@@ -73,6 +82,10 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 		// in the child
 
 		__mldr_postfork_child();
+		// The child is single-threaded here, so releasing the locks it inherited is correct and required.
+		darling_workq_bookkeeping_prefork_release();
+		darling_savedref_bookkeeping_prefork_release();
+		darling_audit_bookkeeping_prefork_release();
 
 		// the old RPC FD will be closed in `guard_table_postfork_child`;
 		// we don't need to close it ourselves.
