@@ -298,22 +298,36 @@ uint64_t mach_absolute_time(void)
 	return out;
 }
 
+/* Mach vouchers are NOT implemented, and that is a deliberate, recorded degradation rather than a missing
+ * implementation to be completed: a voucher carries QoS and resource accounting across a message boundary, and
+ * ignoring it means that accounting is not propagated. The three functions below answer honestly and consistently
+ * for that state -- set says "no voucher attached", adopt returns nothing to adopt, revert has nothing to undo --
+ * and their real callers (CoreFoundation's run loop and syslogd's dbserver) work with those answers.
+ *
+ * Two things must NOT be done to them. Trapping would make every CF run loop fatal, which is why the original
+ * UNIMPLEMENTED_TRAP calls were commented out. Printing would land on a per-message path and produce exactly the
+ * in-path output this tree is removing. If vouchers are ever implemented, the callers must be re-read first, and
+ * the record for this degradation lives in bead dar-4cgp. This is ADR 0004's third category: a shim that is
+ * recorded rather than private or loud. */
 VISIBLE
 boolean_t voucher_mach_msg_set(mach_msg_header_t *msg)
 {
-	// UNIMPLEMENTED_TRAP();
+	// Deliberately degraded (see the note above these three functions): no voucher support. Do NOT uncomment a
+	// trap here -- voucher_mach_msg_set runs per message, so trapping or printing would break or flood CFRunLoop.
 	return 0;
 }
 
 VISIBLE
 void voucher_mach_msg_revert(voucher_mach_msg_state_t state)
 {
-	// UNIMPLEMENTED_TRAP();
+	// Deliberately degraded (see the note above these three functions): no voucher support. Do NOT uncomment a
+	// trap here -- voucher_mach_msg_set runs per message, so trapping or printing would break or flood CFRunLoop.
 }
 
 VISIBLE
 voucher_mach_msg_state_t voucher_mach_msg_adopt(mach_msg_header_t *msg)
 {
-	// UNIMPLEMENTED_TRAP();
+	// Deliberately degraded (see the note above these three functions): no voucher support. Do NOT uncomment a
+	// trap here -- voucher_mach_msg_set runs per message, so trapping or printing would break or flood CFRunLoop.
 	return NULL;
 }
