@@ -4,6 +4,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#include <darling/emulation/linux_premigration/resources/guest-ering.h>
 
 #ifdef DARLING_RPC_SLEEP_ACCOUNT
 // perf #9-decompose: flush the per-callnum recvmsg-sleep table on the clean exit path
@@ -27,6 +28,14 @@ long sys_exit(int status)
 #endif
 #ifdef DARLING_RING_TRANSPORT
 	__dserver_ring_lane_stats_dump();
+#endif
+#ifdef DARLING_RING_TRANSPORT
+	/* The guest ring flushes HERE, beside the two dumps this path already flushes, and NOT from an
+	 * atexit handler: a registration at the thread-registration point was measured to stop shellspawn
+	 * from ever becoming ready on a fresh boot (bisected: record-only passed, adding the registration
+	 * failed). This path is the one already documented as known-safe. Strictly gated inside the dump:
+	 * without DARLING_GUEST_ERING it writes nothing. */
+	darling_guest_ering_dump(2);
 #endif
 
 	native_exit(status);

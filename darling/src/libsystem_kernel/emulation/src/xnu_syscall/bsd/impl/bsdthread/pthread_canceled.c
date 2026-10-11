@@ -11,6 +11,7 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#include <darling/emulation/linux_premigration/resources/guest-ering.h>
 
 /* Diagnostic probe with ATTRIBUTION and with NO syscall of its own.
  *
@@ -42,35 +43,7 @@ static void __pc_probe(const char *tag, int digit) {
 #else
 	id = (unsigned long)(void *)&n;
 #endif
-	for (const char *c = tag; *c && n < 40; ++c) buf[n++] = *c;
-	/* print the VALUE in hex, not a boolean: an earlier form encoded "negative but not -1" as the digit 8,
-	 * which hid the actual status (-EINVAL, the normal "no cancellation pending" answer) behind a
-	 * classification and made the decisive number unknowable from the log. */
-	if (digit != -1) {
-		static const char hex[] = "0123456789abcdef";
-		char tmp[16];
-		int k = 0, i, neg = digit < 0;
-		unsigned long v = neg ? (unsigned long)(-digit) : (unsigned long)digit;
-		if (v == 0) tmp[k++] = '0';
-		while (v > 0 && k < 15) { tmp[k++] = hex[v & 0xf]; v >>= 4; }
-		for (i = 0; i < k && n < 40; ++i) buf[n++] = tmp[k - 1 - i];
-		buf[n++] = neg ? '-' : '+';
-	}
-	buf[n++] = ' '; buf[n++] = 's'; buf[n++] = 'p'; buf[n++] = '=';
-	{
-		static const char hex[] = "0123456789abcdef";
-		char tmp[16];
-		int k = 0, i;
-		unsigned long v = id & 0xfffff;
-		if (v == 0) tmp[k++] = '0';
-		while (v > 0 && k < 16) { tmp[k++] = hex[v & 0xf]; v >>= 4; }
-		for (i = 0; i < k && n < 60; ++i) buf[n++] = tmp[k - 1 - i];
-	}
-	buf[n++] = ']'; buf[n++] = '\n';
-	{
-		long rax = 1, rdi = 2, rsi = (long)buf, rdx = n;
-		__asm__ volatile("syscall" : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx) : : "rcx", "r11", "memory");
-	}
+	darling_guest_ering_record(tag, (unsigned long long)(long long)digit, (unsigned long long)id, 0);
 }
 
 long sys_pthread_canceled(int action)
