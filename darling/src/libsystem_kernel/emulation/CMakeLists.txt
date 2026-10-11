@@ -95,15 +95,29 @@ set(linux_premigration_sources
 )
 
 if (BUILD_TESTING)
-	add_executable(eunion_resolver_test
-		tests/eunion_resolver_test.c
-		src/linux_premigration/eunion_resolver.c
-	)
-	target_include_directories(eunion_resolver_test PRIVATE
-		${CMAKE_CURRENT_SOURCE_DIR}/include
-	)
-	add_test(NAME eunion_resolver_test COMMAND eunion_resolver_test)
-	set_tests_properties(eunion_resolver_test PROPERTIES LABELS eunion-host)
+	# This one is a host-side emulation harness: it calls the Linux entry points
+	# lgetxattr and lsetxattr, which Darwin's sys/xattr.h does not declare
+	# (Apple's does not either - they are Linux names).  It cannot compile in a
+	# build that puts the SDK's headers on the include path, and the two header
+	# sets cannot be mixed in one translation unit: measured, glibc's xattr.h
+	# needs glibc's sys/cdefs.h for __THROW while the SDK's fcntl.h and dirent.h
+	# need Darling's, and whichever comes first breaks the other.  It has never
+	# built in this tree (no eunion_resolver_test.c.o anywhere), so it is off by
+	# default here rather than papered over with a declaration the SDK does not
+	# have; turn DARLING_BUILD_EUNION_RESOLVER_TEST on to build it in an
+	# environment with host headers.
+	option(DARLING_BUILD_EUNION_RESOLVER_TEST "Build the host-side eunion resolver test" OFF)
+	if (DARLING_BUILD_EUNION_RESOLVER_TEST)
+		add_executable(eunion_resolver_test
+			tests/eunion_resolver_test.c
+			src/linux_premigration/eunion_resolver.c
+		)
+		target_include_directories(eunion_resolver_test PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/include
+		)
+		add_test(NAME eunion_resolver_test COMMAND eunion_resolver_test)
+		set_tests_properties(eunion_resolver_test PROPERTIES LABELS eunion-host)
+	endif()
 endif()
 
 set(xnu_syscall_bsd_sources
