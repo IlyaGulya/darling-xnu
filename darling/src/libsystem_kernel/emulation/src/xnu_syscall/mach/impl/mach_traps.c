@@ -260,13 +260,23 @@ retry:
 }
 
 
-// perf#30 (doc section 244): WHO CALLS THE SEMAPHORE FAMILY, AND WITH WHICH NAME. MEASURED need: the server trace showed a
-// `semaphore_signal` arriving with `signal_name = 0` (reply code 15, an error) while the matching waiter sat on name 2307
-// -- so the signal and the wait never met and the waiter timed out for 30 seconds at a time. The server side cannot say
-// who sent it, because only the guest knows its own call stack, and the semaphore family is rare enough to afford a line
-// of tracing (unlike the mach_msg hot path, which is why that one uses the in-memory ring). Read the hatch ONCE, print at
-// most one line per (operation, name) pair so a repeating call site cannot flood the log, and never change the call: the
-// address is the caller's return address in the guest binary, to be symbolized afterwards.
+// perf#30 (doc section 244): WHO CALLS THE SEMAPHORE FAMILY, AND WITH WHICH NAME. The need is real: the server trace
+// shows the semaphore family by name and code only, and only the guest knows its own call stack, so this site prints at
+// most one line per (operation, name) pair, with the caller's return addresses to be symbolized afterwards, and never
+// changes the call.
+//
+// CORRECTION (measured 2026-10-13; the earlier reading of this line was too strong). This comment used to claim that a
+// `semaphore_signal` with `signal_name = 0` (reply code 15, an error) seen while a waiter sat on another name meant "the
+// signal and the wait never met and the waiter timed out for 30 seconds at a time". Neither half of that holds:
+//   * name 0 is Apple's OWN convention on the pthread exit path, not a lost reference: libpthread/src/pthread.c keeps
+//     `semaphore_t custom_stack_sema = MACH_PORT_NULL;` and only sets it inside the joinable/custom-stack branch, so the
+//     ordinary path calls `__bsdthread_terminate(freeaddr, freesize, kport, custom_stack_sema)` with name 0 -- and the
+//     tree's own emulation answers `semaphore_signal_trap_impl(0)` with KERN_INVALID_NAME (15). A name-0 signal is a
+//     benign NO-OP, so an invalid-name signal in a log is not by itself evidence of a lost wake.
+//   * `sec = 30` on the `sys_semwait_signal` chain is a SLEEP, not a lock: `sys_semwait_signal_nocancel` implements
+//     `__semwait_signal` and `nanosleep` is its caller in this tree (external/libc/gen/nanosleep.c waits on the global
+//     `clock_sem`), so a parked `semaphore_timedwait` with sec=30 can be an ordinary `sleep(30)`.
+// Read this line as "which guest code called the semaphore family with which name", and nothing more.
 static void sem_trap_site(const char* op, unsigned int a, unsigned int b) {
 	static int enabled = -1;
 	if (enabled < 0) {
@@ -321,6 +331,50 @@ static void sem_trap_site(const char* op, unsigned int a, unsigned int b) {
 		(unsigned long long)(uintptr_t)ra[1], sym[1],
 		(unsigned long long)(uintptr_t)ra[2], sym[2],
 		(unsigned long long)(uintptr_t)ra[3], sym[3]);
+
+	// perf#30 DIAGNOSTIC (2026-10-13; NOT part of any logical fix): the four frames above ALWAYS stop inside
+	// libsystem_kernel (`semaphore_timedwait_trap_impl`, `_darling_mach_syscall`, `sys_semwait_signal`,
+	// `_darling_bsd_syscall`), so the guest caller this instrument exists for cannot be named from the log at all --
+	// MEASURED: the 30 s wait was attributed to the wrong caller (`pthread_create`) for several runs. The guest can
+	// walk its OWN stack here, so do it, and gate it behind its own hatch so the one-line shape above (and any census
+	// that counts it) is unchanged. Two walks, both bounded and both validated, because a probe that faults measures
+	// nothing:
+	//   kind=fp   -- the compiler's own frame-pointer chain, kept going while every link is 16-byte aligned, strictly
+	//                increasing, and within 1 MiB of the previous frame; an invalid link stops the walk.
+	//   kind=scan -- a word scan of the stack above this frame, filtered through dladdr so only words that resolve to
+	//                a symbol in a loaded image are printed. This is the one that survives an image built without
+	//                frame pointers (a return address IS on the stack, whether or not rbp links the frames), and the
+	//                index `i` is the depth, so the chain is read in order rather than as a set.
+	static int stackOn = -1;
+	if (stackOn < 0) { stackOn = __diag_env_is1("DARLING_SEM_STACK_TRACE"); }
+	if (stackOn) {
+		char* base = (char*)__builtin_frame_address(0);
+		char* fp = base;
+		for (int i = 0; i < 16 && fp != NULL; ++i) {
+			void* ret = ((void**)fp)[1];
+			Dl_info info;
+			if (ret != NULL && dladdr(ret, &info) && info.dli_sname) {
+				__simple_printf("SEM-STACK tcb=0x%llx kind=fp i=%d fp=0x%llx ra=0x%llx sym=%s\n",
+					tcb, i, (unsigned long long)(uintptr_t)fp,
+					(unsigned long long)(uintptr_t)ret, info.dli_sname);
+			}
+			char* next = ((char**)fp)[0];
+			if (next == NULL || next <= fp || (uintptr_t)next - (uintptr_t)fp > (1u << 20) ||
+					((uintptr_t)next & 0xF) != 0) {
+				break;
+			}
+			fp = next;
+		}
+		void** words = (void**)base;
+		for (int i = 0; i < 256; ++i) {
+			void* w = words[i];
+			Dl_info info;
+			if (w != NULL && dladdr(w, &info) && info.dli_sname) {
+				__simple_printf("SEM-STACK tcb=0x%llx kind=scan i=%d w=0x%llx sym=%s\n",
+					tcb, i, (unsigned long long)(uintptr_t)w, info.dli_sname);
+			}
+		}
+	}
 }
 
 kern_return_t semaphore_signal_trap_impl(
