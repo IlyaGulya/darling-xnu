@@ -3458,23 +3458,20 @@ static int gr_blocking_ring_enabled(void) {
 }
 
 static int gr_callnum_is_blocking_family(uint32_t callnum) {
-	switch (callnum) {
-		case 11u:  // fork_wait_for_child
-		case 60u:  // semaphore_wait
-		case 61u:  // semaphore_wait_signal
-		case 62u:  // semaphore_timedwait
-		case 63u:  // semaphore_timedwait_signal
-		// dar-lf4b: the ulock WAITS are BLOCKING (see rpc-supplement.h). Their
-		// callnums are named rather than numeric so this stays in step with the
-		// generated call table. ulock_wake is SIMPLE_C2S and is deliberately not
-		// listed.
-		case dserver_callnum_ulock_wait:
-		case dserver_callnum_ulock_wait2:
-		case dserver_callnum_ulock_wake:
-			return 1;
-		default:
-			return 0;
-	}
+	// perf#30 (dar-route-contract): read the BLOCKING bit from the SAME class table the rest of the
+	// guest reads (dserver-ring.c:256-258, dserver_ring_op_class) instead of hand-copying the family.
+	// The hand-copied switch had drifted from DSERVER_RING_OP_CLASS three ways:
+	//   * its own comment on ulock_wake ("SIMPLE_C2S and is deliberately not listed") contradicted the
+	//     case that listed it -- the class table says SIMPLE_C2S | BLOCKING, so the CASE was right;
+	//   * it omitted semaphore_signal and semaphore_signal_all, classified BLOCKING (rpc-supplement.h
+	//     :972-973) precisely because a release must not queue behind the wait it releases;
+	//   * it omitted the four psynch waits (psynch_mutexwait, psynch_cvwait, psynch_rw_rdlock,
+	//     psynch_rw_wrlock), which are BLOCKING too.
+	// Its numeric cases (11/60/61/62/63) also matched the enum only POSITIONALLY: any insertion into
+	// the generator's `calls` list above fork_wait_for_child re-points them silently. This predicate
+	// is the ONLY gate on the lane-acquisition retry loop below and on DARLING_GUEST_RING_BLOCKING=0,
+	// so a missed member loses both without a word.
+	return (dserver_ring_op_class(callnum) & DSERVER_RING_CLASS_BLOCKING) != 0;
 }
 
 int __dserver_ring_try_generated_rpc(uint32_t callnum, const void* req_body, uint32_t req_body_len,
