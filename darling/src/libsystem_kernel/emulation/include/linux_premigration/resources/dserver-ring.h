@@ -56,6 +56,16 @@ int __dserver_ring_task_self_trap(uint32_t* out_port);
 int __dserver_ring_thread_self_trap(uint32_t* out_port);
 int __dserver_ring_host_self_trap(uint32_t* out_port);
 int __dserver_ring_mach_reply_port(uint32_t* out_port);
+// perf#30 (dar-liaq): thread_get_special_reply_port -- mach_reply_port's SPECIAL half,
+// byte-identical wire shape (EMPTY request, single uint32 port reply), so it reuses
+// gr_port_trap verbatim. It had no route at all: the guest wrapper asked the retired
+// per-thread socket for a transport, `mach_driver_get_fd` declined and printed
+// `[rpc-socket-DENIED call=thread_get_special_reply_port image=kernel delta=0x33D2D]`,
+// and the trap's own impl swallowed the refusal into MACH_PORT_NULL -- which libdispatch's
+// _dispatch_get_thread_reply_port turns into a native ud2 (SIGILL), killing the guest
+// xcodebuild before it could build anything. 0 on a valid round-trip; negative only
+// before publish, when UDS fallback is still safe.
+int __dserver_ring_thread_get_special_reply_port(uint32_t* out_port);
 
 // perf #18 P5-bulk: small-inline-body ops with a header-only reply. On a valid ring round-trip each
 // writes *out_code (the kern_return_t -- use it verbatim, it may be an error like KERN_INVALID_NAME)
@@ -186,6 +196,7 @@ static inline int __dserver_ring_task_self_trap(uint32_t* out_port) { (void)out_
 static inline int __dserver_ring_thread_self_trap(uint32_t* out_port) { (void)out_port; return -1; }
 static inline int __dserver_ring_host_self_trap(uint32_t* out_port) { (void)out_port; return -1; }
 static inline int __dserver_ring_mach_reply_port(uint32_t* out_port) { (void)out_port; return -1; }
+static inline int __dserver_ring_thread_get_special_reply_port(uint32_t* out_port) { (void)out_port; return -1; }
 static inline int __dserver_ring_mach_port_deallocate(uint32_t target, uint32_t name, int* out_code) { (void)target; (void)name; (void)out_code; return -1; }
 static inline int __dserver_ring_mach_port_allocate(uint32_t target, int32_t right, uint64_t name_ptr, int* out_code) { (void)target; (void)right; (void)name_ptr; (void)out_code; return -1; }
 static inline int __dserver_ring_mach_port_insert_right(uint32_t target, uint32_t name, uint32_t poly, int32_t polyPoly, int* out_code) { (void)target; (void)name; (void)poly; (void)polyPoly; (void)out_code; return -1; }

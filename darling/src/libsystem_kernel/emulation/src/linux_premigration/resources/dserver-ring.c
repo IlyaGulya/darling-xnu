@@ -2630,6 +2630,22 @@ int __dserver_ring_mach_reply_port(uint32_t* out_port) {
 	return gr_port_trap((uint32_t)dserver_callnum_mach_reply_port, out_port);
 }
 
+// perf#30 (dar-liaq): thread_get_special_reply_port is mach_reply_port's SPECIAL half and has the
+// IDENTICAL wire shape -- an EMPTY request and a single-uint32 port reply -- so it reuses gr_port_trap
+// verbatim, exactly as thread_self_trap/host_self_trap reuse the same helper. MEASURED on
+// prefix-verify14, both xcodebuild workloads, on the runtime where this was absent:
+//   [rpc-socket-DENIED] pid=797268 tid=797268 call=thread_get_special_reply_port image=kernel delta=0x33D2D denied=1
+// delta=0x33D2D resolves against the DEPLOYED libsystem_kernel to dserver_rpc_thread_get_special_reply_port
+// + 0x1d -- the generated wrapper's UP-FRONT dserver_rpc_hooks_get_socket() (mach_driver_get_fd, which has
+// declined unconditionally since the per-thread socket was retired). The trap had no ring helper and no
+// plane op, and its impl swallowed the refusal into MACH_PORT_NULL, which libdispatch's
+// _dispatch_get_thread_reply_port turns into a native ud2 (SIGILL at libdispatch+0x35977), killing the
+// main thread of xcodebuild. The lane is this trap's home for the same reason it is mach_reply_port's:
+// port minting/copyout over the fiber, no destroy, no caller-S2C, fixed request/reply bodies.
+int __dserver_ring_thread_get_special_reply_port(uint32_t* out_port) {
+	return gr_port_trap((uint32_t)dserver_callnum_thread_get_special_reply_port, out_port);
+}
+
 // perf #18 P5 (dar-1il): generic fast path for a small-inline-body op whose reply is HEADER-ONLY
 // (the meaningful result is the reply hdr's `code` = a kern_return_t, no port/body). Unlike
 // gr_port_trap (empty request, port reply), this publishes `bodylen` bytes of request body inline

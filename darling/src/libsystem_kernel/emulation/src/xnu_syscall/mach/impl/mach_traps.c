@@ -1086,6 +1086,24 @@ kern_return_t _kernelrpc_mach_port_unguard_trap_impl(
 kern_return_t thread_get_special_reply_port_impl(void)
 {
 	unsigned int port_name;
+	// perf#30 (dar-liaq): this trap had NO route at all. MEASURED on prefix-verify14, both xcodebuild
+	// workloads:
+	//   [rpc-socket-DENIED] pid=797268 tid=797268 call=thread_get_special_reply_port image=kernel delta=0x33D2D denied=1
+	// delta=0x33D2D resolves against the DEPLOYED libsystem_kernel to dserver_rpc_thread_get_special_reply_port
+	// + 0x1d, the generated wrapper's up-front dserver_rpc_hooks_get_socket() -- so the refusal was the
+	// guest's own retired per-thread socket and the server never saw the call. Swallowing it into
+	// MACH_PORT_NULL was fatal for the CALLER: libdispatch's _dispatch_get_thread_reply_port mints the
+	// special reply port here (once per thread, which is why there is exactly one denial line) and traps
+	// natively (ud2, SIGILL at libdispatch+0x35977) on a NULL/dead port, killing xcodebuild's main thread
+	// before it built anything. This is mach_reply_port's SPECIAL half and has the identical wire shape
+	// (empty request, single uint32 port reply), so it takes the same lane via gr_port_trap -- the ring
+	// helper falls back only BEFORE publish, where UDS retry is still safe. The lane is also what the
+	// server already keys off (dserver_ring_op_class == SIMPLE_C2S), so the semantics stay the ordinary
+	// Call::ThreadGetSpecialReplyPort -> dtape_thread_get_special_reply_port (directive section 15).
+	int ring_code = __dserver_ring_thread_get_special_reply_port(&port_name);
+	if (ring_code >= 0) {
+		return ring_code == 0 ? port_name : MACH_PORT_NULL;
+	}
 	if (dserver_rpc_thread_get_special_reply_port(&port_name) != 0) {
 		port_name = MACH_PORT_NULL;
 	}
