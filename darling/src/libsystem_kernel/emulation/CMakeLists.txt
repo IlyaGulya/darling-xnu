@@ -6,12 +6,30 @@ enable_language(ASM)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu99 -fvisibility=hidden -fPIC -fno-builtin -ggdb -Wno-int-conversion -Wno-compare-distinct-pointer-types")
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib")
 
+# ONE VINTAGE, ONE PLACE. These four values are the runtime's whole claim about which macOS the guest is, and they
+# must stay a REAL Apple pairing: Darwin 23.0.0 / build 23A344 / product 14.0 is macOS 14.0 (Darwin 23 is the 14.x
+# line). MEASURED BEFORE THE CHANGE: 20.6.0 / 20G1120 / 11.7.4 (macOS 11.7.4, Darwin 20) -- coherent, and too old for
+# modern clients: xcodebuild 26.3 carries `minos 14.0` and refused with
+# "Executable requires at least macOS 14.0, but is being run on macOS 11.7.4, and so is exiting."
+#
+# THE SAME VINTAGE MUST BE CHANGED IN ALL FIVE PLACES, or the guest claims two different systems at once: here
+# (kern.osrelease/kern.version/kern.osversion/kern.osproductversion, and uname(2), which reads the same EMULATED_*
+# values), src/frameworks/CoreServices/SystemVersion.plist (sw_vers, NSProcessInfo, WebCore and Security analytics),
+# and the checked-in SDK skeleton (SDK.../SDKSettings.plist and .json plus the platform Info.plist, which a compiler
+# reads for its default deployment target).
+#
+# FOLLOW-UP, RECORDED HERE ON PURPOSE: our own components are still compiled with
+# -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET} = 11.0 (darling/CMakeLists.txt, "the version of macOS we're
+# simulating"). Raising what the SYSTEM reports therefore makes @available/__builtin_available-gated paths inside our
+# own code live that were dead while the system claimed 11.x. That is a real consequence of this change, it is
+# deliberately NOT fixed here (the deployment target is what our binaries require, not what the system is), and
+# whoever raises it next should re-measure those paths.
 add_definitions(-DBSDTHREAD_WRAP_LINUX_PTHREAD
 	-DEMULATED_SYSNAME="Darwin"
-	-DEMULATED_RELEASE="20.6.0"
-	-DEMULATED_VERSION="Darwin Kernel Version 20.6.0"
-	-DEMULATED_OSVERSION="20G1120"
-	-DEMULATED_OSPRODUCTVERSION="11.7.4"
+	-DEMULATED_RELEASE="23.0.0"
+	-DEMULATED_VERSION="Darwin Kernel Version 23.0.0"
+	-DEMULATED_OSVERSION="23A344"
+	-DEMULATED_OSPRODUCTVERSION="14.0"
 )
 
 # include src/startup for rtsig.h

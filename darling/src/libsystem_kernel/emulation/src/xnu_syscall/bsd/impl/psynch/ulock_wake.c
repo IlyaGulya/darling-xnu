@@ -73,6 +73,17 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 	}
 
 	uint32_t retval = 0;
+	// DIAGNOSTIC (bounded): every ulock wake RPC with its WORD ADDRESS and thread. A wake that never
+	// appears here is a wake the server never received, whatever the lock layer decided.
+	{
+		static int ulk_rpc_reported = 0;
+		if (ulk_rpc_reported < 256) {
+			++ulk_rpc_reported;
+			__simple_fprintf(2, "[ulk rpc=wake tid=%d op=0x%x addr=%p wake=%llu]\n",
+			                 (int)LINUX_SYSCALL(__NR_gettid), (unsigned)operation, addr,
+			                 (unsigned long long)wake_value);
+		}
+	}
 	int ret = dserver_rpc_ulock_wake(operation, (uint64_t)(uintptr_t)addr, wake_value, &retval);
 
 	if (ret == -LINUX_EINTR)

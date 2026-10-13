@@ -578,6 +578,22 @@ have_nl:
 
 __attribute__ ((visibility ("default")))
 void __simple_abort(void) {
+	/* WHO ABORTED, and why this is not just decoration.
+	 *
+	 * MEASURED: the kernel trap log of a failing T4 link named THIS function as the faulting site
+	 * ("traps: ... trap invalid opcode ip:... in libsystem_kernel.dylib[...+0x485fa]"), because
+	 * sys_kill RETURNS and the __builtin_unreachable() that followed it compiled to a real ud2 on the
+	 * path after the call. Two consequences, both bad: the process was reported as an illegal
+	 * instruction instead of an abort, and the caller was hidden -- the message sites all print
+	 * before aborting, but that line was lost while the trap was what got reported.
+	 *
+	 * The return address goes out BEFORE anything fatal, so the abort names its caller. */
+	__simple_printf("__simple_abort pid=%d ra=%p", (int)sys_getpid(), __builtin_return_address(0));
 	sys_kill(sys_getpid(), SIGABRT, 1);
-	__builtin_unreachable();
+	/* If SIGABRT is blocked or has a handler that returns, the process must still die HERE rather
+	 * than fall into ud2. exit_group as a raw syscall cannot fail through errno. */
+	for (;;) {
+		__asm__ volatile("syscall" :: "a"(231L) /* exit_group */, "D"(134L) /* 128+SIGABRT */
+		                 : "rcx", "r11", "memory");
+	}
 };

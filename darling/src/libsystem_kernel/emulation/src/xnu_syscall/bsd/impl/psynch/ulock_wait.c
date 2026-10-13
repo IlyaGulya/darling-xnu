@@ -103,6 +103,17 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
 	}
 
 	uint32_t retval = 0;
+	// DIAGNOSTIC (bounded): every ulock RPC with its WORD ADDRESS and thread, so it can be matched
+	// against the server's ledger points and against the word values the lock layer prints.
+	{
+		static int ulk_rpc_reported = 0;
+		if (ulk_rpc_reported < 256) {
+			++ulk_rpc_reported;
+			__simple_fprintf(2, "[ulk rpc=wait tid=%d op=0x%x addr=%p value=%llu timeout=%u]\n",
+			                 (int)LINUX_SYSCALL(__NR_gettid), (unsigned)operation, addr,
+			                 (unsigned long long)value, (unsigned)timeout);
+		}
+	}
 	int ret = dserver_rpc_ulock_wait(operation, (uint64_t)(uintptr_t)addr, value, timeout, &retval);
 
 	if (ret == -LINUX_EINTR)

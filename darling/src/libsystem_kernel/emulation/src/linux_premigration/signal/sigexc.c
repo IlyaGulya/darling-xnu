@@ -147,6 +147,66 @@ static void handle_rt_signal(int signum)
 	//external/lkm_call(0x1028, buf);
 }
 
+/* Diagnostic only: a fault ADDRESS is unusable without the mapping that contains it, and a guest that dies
+ * takes its /proc/self/maps with it. One bounded read of /proc/self/maps, printing the single line whose range
+ * contains the fault address, turns "addr=0x..." into "image+offset next to the file name", which is what makes
+ * the next question a symbol lookup instead of a guess. Raw syscalls only: this runs in a raw handler. */
+static void
+sigexc_report_fault_map(unsigned long addr)
+{
+	extern void __simple_fprintf(int, const char*, ...);
+	/* NOT the altstack: the handler is RUNNING on it. A separate static buffer is required. */
+	static char fault_map_buf[16384];
+	char* buf = fault_map_buf;
+	long n;
+	int fd = (int)LINUX_SYSCALL(__NR_openat, -100, (const char*)"/proc/self/maps", 0, 0);
+	if (fd < 0) {
+		return;
+	}
+	while ((n = (long)LINUX_SYSCALL(__NR_read, fd, buf, sizeof fault_map_buf - 1)) > 0) {
+		char* p = buf;
+		buf[n] = 0;
+		while (*p) {
+			char* e = p;
+			unsigned long s = 0, t = 0;
+			char* q;
+			while (*e && *e != '\n') {
+				++e;
+			}
+			{
+				char save = *e;
+				*e = 0;
+				q = p;
+				while (*q && *q != '-' && *q != ' ') {
+					char c = *q++;
+					if (c >= '0' && c <= '9') s = (s << 4) + (unsigned long)(c - '0');
+					else if (c >= 'a' && c <= 'f') s = (s << 4) + (unsigned long)(c - 'a' + 10);
+				}
+				if (*q == '-') {
+					++q;
+					while (*q && *q != ' ') {
+						char c = *q++;
+						if (c >= '0' && c <= '9') t = (t << 4) + (unsigned long)(c - '0');
+						else if (c >= 'a' && c <= 'f') t = (t << 4) + (unsigned long)(c - 'a' + 10);
+					}
+				}
+				if (s && addr >= s && addr < t) {
+					__simple_fprintf(2, "[sigexc-fault-map %s]\n", p);
+					*e = save;
+					(void)LINUX_SYSCALL(__NR_close, fd);
+					return;
+				}
+				*e = save;
+			}
+			if (!*e) {
+				break;
+			}
+			p = e + 1;
+		}
+	}
+	(void)LINUX_SYSCALL(__NR_close, fd);
+}
+
 void sigexc_setup(void)
 {
 	// SETUP PROBE. sigexc_setup() is the ONE place that makes Darling's delivery handler the kernel
@@ -397,6 +457,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 		static unsigned char reported_fatal[64];
 		if (linux_signum >= 0 && linux_signum < 64 && !reported_fatal[linux_signum]) {
 			reported_fatal[linux_signum] = 1;
+			sigexc_report_fault_map((unsigned long)(uintptr_t)info->si_addr);
 			__simple_fprintf(2, "[sigexc-fatal sig=%d code=%d addr=%p pid=%d tid=%d]\n",
 				linux_signum, info ? (int)info->si_code : -1,
 				info ? (void*)(uintptr_t)info->si_addr : (void*)0,

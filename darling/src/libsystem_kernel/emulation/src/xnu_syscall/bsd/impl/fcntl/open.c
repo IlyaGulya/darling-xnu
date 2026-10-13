@@ -68,13 +68,18 @@ static void __open_probe(const char *tag, int digit) {
 /* WHICH PATH IS BEING OPENED. MEASURED: one process opens files in a loop (40+ opens on one sp) and never reaches the
  * workload's first print, and the stage marks name only who called open, never what for -- so the loop could not be
  * attributed to a loader search, a retry, or a wrong root. The tag is a literal; the path bytes follow it in the SAME
- * single write, so the probe still adds no syscall per call and cannot write twice. */
+ * single write, so the probe still adds no syscall per call and cannot write twice.
+ *
+ * The buffer holds the WHOLE path now. MEASURED: at 44 characters the T4 linker's reads all came out as
+ * "/Volumes/SystemRoot/home/ilyagulya/work/loca..." -- enough to say "the Xcode tree" and nothing about
+ * WHICH file, which is exactly the question the probe exists to answer when a link stops between two
+ * opens. A longer static buffer costs nothing on a path that already writes one line per open. */
 static void __open_path_probe(const char *path) {
-	char buf[64];
+	char buf[300];
 	int n = 0, i;
 	for (const char *c = "[open-path "; *c; ++c) buf[n++] = *c;
 	if (path != 0) {
-		for (i = 0; i < 44 && path[i] != '\0'; ++i) buf[n++] = path[i];
+		for (i = 0; i < 280 && path[i] != '\0'; ++i) buf[n++] = path[i];
 	} else {
 		buf[n++] = '0';
 	}
