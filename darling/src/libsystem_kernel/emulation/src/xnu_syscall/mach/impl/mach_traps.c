@@ -1353,11 +1353,43 @@ kern_return_t pid_for_task_impl(
 				mach_port_name_t t,
 				int *x)
 {
-	int code = dserver_rpc_pid_for_task(t, x);
+	int code = -1;
+	int planeStatus = -1;
+	// perf#30 (directive section 2, dar-liaq): pid_for_task had NO ring route and NO plane op, so it fell to the
+	// retired per-thread socket. MEASURED on prefix-verify14, both xcodebuild workloads:
+	// `[rpc-socket-DENIED] pid=670051 tid=670051 call=pid_for_task image=kernel delta=0x3B0A0 denied=1` resolved
+	// against the deployed libsystem_kernel to `dserver_rpc_pid_for_task + 0x20` -- the generated wrapper's UP-FRONT
+	// `dserver_rpc_hooks_get_socket()` -- followed by `pid_for_task failed (internally): -32` and __simple_abort()
+	// from CoreSymbolicationDT's CSCppMachTask while DVTFoundation symbolicates a backtrace. The process MANAGEMENT
+	// PLANE is its home, like mach_port_type / mach_port_get_attributes / the mk_timer family already there; the
+	// server runs the ORDINARY Call, so the semantics exist once (directive section 15). The task NAME travels in
+	// payload word 0 and the OUT pid as the GUEST ADDRESS the Call writes through writeMemory -- the same shape
+	// mach_port_get_attributes uses for its OUT parameters. Only `planeStatus == -1` (nothing published) falls back
+	// to the datagram.
+	{
+		uint64_t reply0 = 0;
+		planeStatus = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_PID_FOR_TASK,
+			(uint64_t)(uint32_t)t, (uint64_t)(uintptr_t)x, 0, 0, &reply0, 0);
+		if (planeStatus != -1) {
+			// `planeStatus` IS the trap's reply code (the server publishes it as reply_status, the same value the
+			// datagram path returned), so an invalid task name keeps its own kern_return_t -- KERN_FAILURE -- and is
+			// not confused with a transport failure.
+			code = planeStatus;
+		}
+	}
+	if (planeStatus == -1) {
+		code = dserver_rpc_pid_for_task(t, x);
+	}
 
 	if (code < 0) {
-		__simple_printf("pid_for_task failed (internally): %d\n", code);
-		__simple_abort();
+		// APPLE-SHAPED FAILURE (dar-liaq). pid_for_task returns a kern_return_t and must NEVER kill its caller;
+		// Apple's man page for task_for_pid/pid_for_task has no fatal case, and the caller here is CoreSymbolication
+		// symbolicating an exception backtrace -- an abort inside it destroys the very report the call exists to
+		// produce. A transport that cannot carry the request is not the caller's fault and has no kern_return_t of
+		// its own, so it is reported as KERN_FAILURE and the caller's own error path runs. The refusal itself is not
+		// silent: mach_driver_get_fd prints `[rpc-socket-DENIED call=pid_for_task ...]` and the plane prints
+		// `[plane-refuse]/[plane-exhausted]`, so the transport state stays visible in the run log.
+		return KERN_FAILURE;
 	}
 
 	return code;
