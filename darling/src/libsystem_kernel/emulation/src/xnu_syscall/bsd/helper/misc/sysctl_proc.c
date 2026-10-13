@@ -4,15 +4,15 @@
 #include <sys/errno.h>
 #include <stdbool.h>
 
-#include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+#include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/conversion/dirent/getdirentries.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 #include <darlingserver/rpc.h>
 #include <darling/emulation/linux_premigration/resources/dserver-ring.h>
@@ -44,8 +44,7 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
 int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen)
 {
 	int fd, ret = 0;
-	char dents[256];
-	long basep = 0;
+	char dents[512];
 	int nproc = 0;
 	struct kinfo_proc_chain *first = NULL, *last = NULL;
 
@@ -54,17 +53,29 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 	if (*buflen > 0 && out == NULL)
 		return -EFAULT;
 
-	fd = sys_open_nocancel("/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
+	/*
+	 * Parse the procfs this process actually has, not the one a guest path resolves to.
+	 * darlingserver mounts a procfs only for its non-rootless PID namespace
+	 * (darlingserver.cpp: the `if (!rootless)` mount), so on a rootless prefix the
+	 * vchroot-resolved path "/proc" does not exist and every KERN_PROC query failed with
+	 * ENOENT -- MEASURED on a rootless prefix: opendir("/proc") and
+	 * sysctl(KERN_PROC_PID, getpid()) both returned errno=ENOENT. Raw Linux syscalls read
+	 * the process's OWN mount namespace, which is the procfs whose entries carry the
+	 * caller's pid in rootless mode (no PID namespace, so getpid() is the host pid) and the
+	 * namespace pid in rootfull mode. sigexc.c and lkm.c already reach a /proc/self path
+	 * this way; this is the same route for the process table.
+	 */
+	fd = LINUX_SYSCALL4(__NR_openat, LINUX_AT_FDCWD, "/proc", LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
 	if (fd < 0)
 		return fd;
 
-	while ((ret = sys_getdirentries(fd, (char*) dents, sizeof(dents), &basep)) > 0)
+	while ((ret = LINUX_SYSCALL3(__NR_getdents64, fd, dents, sizeof(dents))) > 0)
 	{
 		int pos = 0;
 		
 		while (pos < ret)
 		{
-			struct bsd_dirent* dent = (struct bsd_dirent*) &dents[pos];
+			struct linux_dirent64* dent = (struct linux_dirent64*) &dents[pos];
 			struct kinfo_proc_chain* cur;
 			// __simple_printf("Looking at %s\n", dent->d_name);
 
@@ -129,11 +140,14 @@ bool read_string(const char* path, char* dst, int maxlen)
 {
 	int fd, rd;
 
-	fd = sys_open(path, BSD_O_RDONLY, 0);
+	/* Same reason as in _sysctl_proc: read the caller's OWN procfs rather than the guest
+	 * path. Every caller passes a /proc path, and a rootless guest has no procfs at the
+	 * vchroot spelling. */
+	fd = LINUX_SYSCALL4(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
 	if (fd < 0)
 		return false;
 
-	rd = sys_read(fd, dst, maxlen-1);
+	rd = LINUX_SYSCALL3(__NR_read, fd, dst, maxlen-1);
 	if (rd >= 0)
 		dst[rd] = '\0';
 
