@@ -112,6 +112,16 @@ static int vchroot_read_fd_path(int fd, char* path, int cap)
 // for an object that lives OUTSIDE both union layers (the /Volumes/SystemRoot escape hatch). It is
 // a real absolute guest path, but it names no union path -- no upper and no lower root corresponds
 // to it -- so upper/lower merge semantics must never be applied to it.
+//
+// ADDING A HATCH IS A THREE-SITE CHANGE. A new hatch prefix must be taught to ALL of:
+//   1. this literal, the single spelling every predicate compares against;
+//   2. the resolver's rewrite, vchroot_run() below: the exact-tail-length test plus the
+//      eunion_ascii_ncasecmp() comparison against EXIT_PATH that switches the context to the real
+//      host root when the hatch is resolved rather than translated;
+//   3. the guest-visible consumers that special-case the hatch, currently
+//      src/xnu_syscall/bsd/helper/ioctl/filio.c (F_GETPATH strips EXIT_PATH back off the reported
+//      path so darling's clients never see it).
+// A hatch that reaches only one site leaves the other two addressing paths that do not exist.
 static const char EXIT_PATH[] = "/Volumes/SystemRoot";
 
 #ifdef EUNION
@@ -231,6 +241,9 @@ static int vchroot_is_exit_path(const char* guest)
 #endif
 #ifndef LINUX_ENOTDIR
 #define LINUX_ENOTDIR 20
+#endif
+#ifndef LINUX_EXDEV
+#define LINUX_EXDEV 18
 #endif
 #ifndef LINUX_EIO
 #define LINUX_EIO 5
@@ -1153,8 +1166,16 @@ int vchroot_prepare_write_at(int dfd, const char* rel)
 	fp.fd = dfd; fp.path = base; fp.maxlen = sizeof(base);
 	if (vchroot_fdpath(&fp) < 0)
 		return 0; // cannot map the dirfd: leave to the absolute path (no-op)
-	if (base[0] != '/')
-		return 0; // dirfd resolved outside the guest (escape hatch): no-op
+	// A SUCCESSFUL vchroot_fdpath() always yields a '/'-prefixed guest path (see its contract),
+	// so the only non-union base it can name is the EXIT_PATH escape hatch: an fd that lives
+	// OUTSIDE both union layers, whose objects belong to the native host root rather than to the
+	// union. Joining `rel` onto the hatch would synthesize a guest path that no layer can
+	// resolve, and the object behind the fd is not union-managed at all -- so a no-op success
+	// (0) is the correct outcome, exactly as for an unmappable dirfd just above. (This branch
+	// used to test `base[0] != '/'`, which the producer never emits on success: the predicate
+	// was dead and never answered the question its comment claimed.)
+	if (vchroot_is_exit_path(base))
+		return 0;
 
 	// join base + "/" + rel into a guest-absolute path
 	char guest[4096];
@@ -1821,10 +1842,21 @@ lower_done:
 }
 
 // Bounded API: no successful partial listing on capacity exhaustion.
+//
+// `guest` is a PATH, not an fd, so unlike vchroot_getdents_merge() this entry point can NEVER
+// fall back to the kernel's raw listing: it holds no descriptor for the directory. Its caller
+// must therefore never hand it an EXIT_PATH escape-hatch path. The union has no upper and no
+// lower root for such a path, so the merge would find neither, return an empty listing with NO
+// error, and the caller could not tell that apart from a genuinely empty directory -- the exact
+// silent-empty failure an out-of-union directory caused on the fd-keyed path. Refuse the hatch
+// loudly instead of lying: an out-of-union caller already holds the fd and must ask the kernel
+// directly (vchroot_getdents_merge() / raw getdents64), where the raw pass-through applies.
 int vchroot_readdir_merge(const char* guest, char* out, int cap)
 {
-	if (!out || cap <= 0)
+	if (!out || cap <= 0 || !guest)
 		return -LINUX_EINVAL;
+	if (vchroot_is_exit_path(guest))
+		return -LINUX_EXDEV;
 	struct eunion_name_buffer visible = { .data = out, .capacity = (size_t)cap };
 	struct eunion_name_buffer hidden = { .growable = 1 };
 	int result = eunion_readdir_merge(guest, &visible, &hidden);
@@ -2084,6 +2116,11 @@ int vchroot_getdents_merge(int fd, char* out, int cap)
 		// <prefix>/Volumes/SystemRoot/... in both layers, find neither, and report an EMPTY
 		// directory for a directory that has entries -- the caller cannot tell that from an
 		// empty one, because no error comes back.
+		//
+		// Do NOT reorder these operands. `guest` is written ONLY by a SUCCESSFUL
+		// vchroot_fdpath(), so the fdpath call must be evaluated first; the || short-circuit
+		// guarantees exactly that. Swapping them (`vchroot_is_exit_path(guest) || ...`) would
+		// inspect an uninitialised buffer whenever the fd cannot be mapped.
 		if (vchroot_fdpath(&fp) < 0 || vchroot_is_exit_path(guest))
 		{
 			vchroot_dir_closed(fd);
@@ -2684,6 +2721,18 @@ static bool next_component(const char* from, const char** end)
 	return *from;
 }
 
+// Resolve an open fd to the guest path the emulation should use for it. Returns 0 with
+// args->path filled in, or a negative Linux errno.
+//
+// CONTRACT OF A SUCCESSFUL RESULT: args->path is ALWAYS '/'-prefixed, but it may name NO UNION
+// PATH AT ALL. An fd that lives OUTSIDE both union layers (a native-host-root object, e.g. the
+// directory behind /Volumes/SystemRoot/...) succeeds with the EXIT_PATH escape hatch: a real
+// absolute guest path that corresponds to no upper and no lower root. Every caller that keys
+// UNION semantics (copy-up, whiteout, readdir merge, getdents merge, template protection) on this
+// result MUST therefore consult vchroot_is_exit_path() first: applying those semantics to the
+// hatch silently addresses <prefix>/Volumes/SystemRoot/... and <libexec>/Volumes/SystemRoot/...,
+// paths that exist under neither root, so the union reports an empty result for a real object
+// (see vchroot_getdents_merge() and vchroot_prepare_write_fd() for the two callers that do ask).
 int vchroot_fdpath(struct vchroot_fdpath_args* args)
 {
 	char link[4096];
