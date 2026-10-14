@@ -108,6 +108,12 @@ static int vchroot_read_fd_path(int fd, char* path, int cap)
 	return length;
 }
 
+// The guest spelling of the native host root: what vchroot_fdpath()/vchroot_unexpand() hand back
+// for an object that lives OUTSIDE both union layers (the /Volumes/SystemRoot escape hatch). It is
+// a real absolute guest path, but it names no union path -- no upper and no lower root corresponds
+// to it -- so upper/lower merge semantics must never be applied to it.
+static const char EXIT_PATH[] = "/Volumes/SystemRoot";
+
 #ifdef EUNION
 // ============================ E-UNION provenance ============================
 // The E-UNION code in this file (all #ifdef EUNION blocks: union resolve,
@@ -180,6 +186,18 @@ static void eunion_init_from_prefix(void)
 		return; // not provisioned for union -> stay inert (copy-mode)
 
 	set_libexec_path(EUNION_LIBEXEC_PATH);
+}
+
+// Is this guest path the EXIT_PATH escape hatch rather than a union-managed path? Every caller that
+// resolves an fd to a guest path must ask, because vchroot_fdpath() reports an fd that is outside
+// both union layers with SUCCESS and an EXIT_PATH/<host path> result. Applying upper/lower semantics
+// to such a path resolves it to <prefix>/Volumes/SystemRoot/... and
+// <libexec>/Volumes/SystemRoot/..., which exist under neither root, so the union sees an empty
+// directory where the caller expects the real one.
+static int vchroot_is_exit_path(const char* guest)
+{
+	int el = (int)sizeof(EXIT_PATH) - 1;
+	return strncmp(guest, EXIT_PATH, el) == 0 && (guest[el] == '\0' || guest[el] == '/');
 }
 
 // -------- E-UNION copy-on-write ------------------------------------------
@@ -1173,17 +1191,11 @@ int vchroot_prepare_write_fd(int fd, char* out, int cap)
 		return 0; // cannot map the fd: proceed with the original fd
 	if (guest[0] != '/')
 		return 0; // not an absolute guest path: not union-managed
-	// vchroot_fdpath detranslates a fd that lives OUTSIDE both union layers to the
-	// EXIT_PATH escape hatch ("/Volumes/SystemRoot/..."), which is a real absolute
-	// path but points at the native host root, NOT the union. Such a fd is not
-	// union-managed -- proceed with the original fd. (EXIT_PATH is defined further
-	// down; compare against the literal here.)
-	{
-		static const char esc[] = "/Volumes/SystemRoot";
-		int el = (int)sizeof(esc) - 1;
-		if (strncmp(guest, esc, el) == 0 && (guest[el] == '\0' || guest[el] == '/'))
-			return 0;
-	}
+	// An fd that lives OUTSIDE both union layers detranslates to the EXIT_PATH escape hatch
+	// ("/Volumes/SystemRoot/..."), which is a real absolute path but points at the native host
+	// root, NOT the union. Such an fd is not union-managed -- proceed with the original fd.
+	if (vchroot_is_exit_path(guest))
+		return 0;
 
 	if (!eunion_manage(guest))
 		return 0;
@@ -2064,7 +2076,15 @@ int vchroot_getdents_merge(int fd, char* out, int cap)
 		char guest[4096];
 		struct vchroot_fdpath_args fp;
 		fp.fd = fd; fp.path = guest; fp.maxlen = sizeof(guest);
-		if (vchroot_fdpath(&fp) < 0) // not under the prefix: no merge to do
+		// An fd that is not under the union has nothing to merge, so it must take the raw
+		// getdents64 pass-through. That covers TWO cases: vchroot_fdpath() failing (fd under
+		// neither root) AND vchroot_fdpath() succeeding with the EXIT_PATH escape hatch (an fd
+		// outside both union layers, e.g. a native-host-root directory reached as
+		// /Volumes/SystemRoot/...). Merging the escape hatch would look up
+		// <prefix>/Volumes/SystemRoot/... in both layers, find neither, and report an EMPTY
+		// directory for a directory that has entries -- the caller cannot tell that from an
+		// empty one, because no error comes back.
+		if (vchroot_fdpath(&fp) < 0 || vchroot_is_exit_path(guest))
 		{
 			vchroot_dir_closed(fd);
 			return LINUX_SYSCALL(__NR_getdents64, fd, out, cap);
@@ -2106,8 +2126,6 @@ int vchroot_getdents_merge(int fd, char* out, int cap)
 	return written; // 0 when cursor reaches used -> end of merged stream
 }
 #endif
-
-static const char EXIT_PATH[] = "/Volumes/SystemRoot";
 
 // ASCII case-insensitive compare of the first n bytes, with NO dependency on a
 // locale_t. The EXIT_PATH escape-hatch check used strncasecmp_l(..., LC_C_LOCALE)
