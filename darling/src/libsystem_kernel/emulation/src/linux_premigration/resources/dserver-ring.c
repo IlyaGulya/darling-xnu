@@ -159,7 +159,9 @@ static int             g_lanes_exhausted_logged = 0;
 // __dserver_ring_postfork_reset() (which runs in the child before it returns to user code) and cleared once
 // this image's catalog holds a lane for the child's OWN tid. Until then the ulock family takes the host
 // futex rather than entering the ring/plane path -- the child's first queue call otherwise tries to take up
-// the inherited process-control lane (ATTACH_LANE, op=7), does not survive it, and traps with SIGSEGV.
+// the inherited process-control lane (ATTACH_LANE, op=3; op=7 is PTHREAD_CANCELED -- see
+// DSERVER_PROCESS_CONTROL_OP_* in darlingserver/include/darlingserver/rpc-supplement.h), does not
+// survive it, and traps with SIGSEGV.
 static int             g_postfork_child_pending = 0;
 
 // dar-lf4b: the PID that established this image's ring catalog. After fork the child's pid differs from the
