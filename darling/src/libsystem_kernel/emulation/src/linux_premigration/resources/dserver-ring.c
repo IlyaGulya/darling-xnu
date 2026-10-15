@@ -3230,6 +3230,21 @@ int __dserver_plane_urgent_publish(uint32_t op, uint64_t p0, uint64_t p1, uint64
 		        DSERVER_PROCESS_CONTROL_URGENT_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			page->urgent_op[u] = op;
 			page->urgent_seq[u] = __atomic_add_fetch(&urgentSeq, 1, __ATOMIC_RELAXED);
+			/* THE PUBLISHER'S IDENTITY, PUBLISHED BEFORE THE RELEASE STORE (follow-up 4, 2026-10-15).
+			 * MEASURED: this publisher did not write it at all, and the server's urgent consumer builds the
+			 * call header from `urgent_tid[u]` -- so every interrupt_enter/interrupt_exit published from signal
+			 * context carried tid 0 on a slot never used by the poll variant, and a STALE tid on a slot that
+			 * was. tid 0 is unresolvable: `Thread::Thread` scans /proc/<pid>/task for that nsid, finds no task
+			 * with it and throws ESRCH, so the server answered 10385 interrupt_enter and 9092 interrupt_exit
+			 * calls in one 300 s arm with -ESRCH ([srv-nothread num=14 hpid=1693517 htid=0 ...] and
+			 * [thr-noid pid=1693517 ask_nstid=0] in the harness log), never pushed the interrupt context, and
+			 * the exits landed as "interrupt exit with no matching enter; nothing to restore" (1168 of them in
+			 * the same log). A stale tid is worse than 0: it resolves, so the context is recorded against a
+			 * FOREIGN thread. `__dserver_plane_urgent_publish_wait` publishes this identity with a raw syscall
+			 * before its own release store and is the only reason its calls ever resolved; this publisher must
+			 * do exactly the same, in the same order -- and the same raw syscall, because this runs in a signal
+			 * context where nothing lazily-initialised may be touched. */
+			page->urgent_tid[u] = (int32_t)LINUX_SYSCALL(__NR_gettid);
 			page->urgent_payload[u][0] = p0;
 			page->urgent_payload[u][1] = p1;
 			page->urgent_payload[u][2] = p2;
