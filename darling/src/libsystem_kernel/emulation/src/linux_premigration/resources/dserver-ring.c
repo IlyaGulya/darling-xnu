@@ -1587,6 +1587,54 @@ static void gr_attach_trace(const char* phase, int tid, long rc, uint32_t reject
 	                 rc, reject);
 }
 
+// THE LANE'S BACKING STORE MUST NOT BE REACHABLE THROUGH A DIAGNOSTIC DESCRIPTOR.
+//
+// Every diagnostic in this file is a RAW write to the process's stdio descriptors (`__simple_fprintf(2,
+// ...)`, and `__simple_printf` on fd 1). A descriptor number is not a destination: it is whatever the
+// process's fd table currently holds there, and a process can reach this code with fd 1 or fd 2 free. When
+// that happens `memfd_create` returns that very number (it is the lowest free one), so the lane's CONTROL
+// BLOCK lives at file offset 0 of the descriptor this file's diagnostics write to, and the first
+// `[dring-attach] ...` trace or plane-attach line OVERWRITES THE RING HEADER of the lane it is describing.
+//
+// MEASURED 2026-10-15 (xcodebuild's build-service child; evidence/progress-collapse-rung,
+// runs/postfix-child-core.txt, and the core's own page bytes):
+//   * `dserver_ring_producer_begin + 0x16` (`mov 0x40(%rax),%eax`, reading `ring->tail`) faulted at
+//     si_addr 0x7318b83c9f60, i.e. `c2s + 0x40` for ring = 0x7318b83c9f20;
+//   * the lane's own mapping (the only `/memfd:dring` in the core, at 0x731897d13000) held, at offset 0,
+//     the ASCII of this file's plane-attach diagnostic:
+//     `[dring-plane-attach] ok tid=321809 rc=0 reject=0 wake=7\n`;
+//   * `shm->c2s_ring_off` (offset 20 of the control block) is therefore the ASCII `" ok "` (0x206B6F20),
+//     and 0x731897d13000 + 0x206B6F20 == 0x7318b83c9f20 EXACTLY: the fault address is the diagnostic text
+//     read back as an offset. The three pre-fix cores show the same aliasing with the earlier
+//     `[dring-attach] RING_ATTACH_RPC_SENT ...` line at offset 0, i.e. this is not gated by any diagnostic
+//     hatch, and the same child's server log carries five `attach-lane-op ... reject=1` retries, which is
+//     the SERVER reading that text where the control block's magic belongs.
+//
+// SO: a descriptor handed back below this limit is moved above it, with the CLOEXEC property kept (the
+// memfd itself was created MFD_CLOEXEC). Failure to move it FAILS the attach -- a lane whose backing store
+// a later diagnostic could clobber must not be published at all; the caller's existing failure path leaves
+// the thread on the datagram transport, which is always correct. Naming the reason here rather than
+// silently publishing is the file's own rule for a failure path.
+#define GR_DIAG_FD_LIMIT 3   // 0/1/2 are the descriptors this file's diagnostics write to
+#define GR_F_DUPFD_CLOEXEC_LINUX 1030  // fcntl(2) F_DUPFD_CLOEXEC; the raw-syscall boundary speaks LINUX numbers
+
+static long gr_memfd_private(void) {
+	// memfd_create("dring", MFD_CLOEXEC=0x1)
+	long fd = LINUX_SYSCALL(__NR_memfd_create, "dring", 0x1u);
+	if (fd < 0 || fd >= GR_DIAG_FD_LIMIT) {
+		return fd;
+	}
+	long moved = LINUX_SYSCALL3(__NR_fcntl, fd, (long)GR_F_DUPFD_CLOEXEC_LINUX, (long)GR_DIAG_FD_LIMIT);
+	if (moved < GR_DIAG_FD_LIMIT) {
+		// No descriptor above the diagnostic range is available: refuse rather than publish a lane whose
+		// control block sits at fd 2. `moved` may be a *negative* errno; the caller only needs < 0.
+		LINUX_SYSCALL1(__NR_close, fd);
+		return (moved < 0) ? moved : -1;
+	}
+	LINUX_SYSCALL1(__NR_close, fd);
+	return moved;
+}
+
 static gr_lane_t* gr_attach_lane(int tid) {
 	gr_attach_trace("RING_ATTACH_BEGIN", tid, 0, 0);
 	{
@@ -1649,8 +1697,9 @@ static gr_lane_t* gr_attach_lane(int tid) {
 	uint64_t total   = (s2c_off + ring_span + 63u) & ~63ull;
 
 	// On ANY failure below we must RELEASE the claimed slot (active back to 0) so it isn't leaked.
-	// memfd_create("dring", MFD_CLOEXEC=0x1)
-	long memfd = LINUX_SYSCALL(__NR_memfd_create, "dring", 0x1u);
+	// gr_memfd_private() creates "dring" (MFD_CLOEXEC) AND keeps it out of the stdio range this file's own
+	// diagnostics write to -- see the block comment above it for the measured fault that made that a rule.
+	long memfd = gr_memfd_private();
 	if (memfd < 0) { __simple_fprintf(2, "[dring-attach-fail] memfd tid=%d rc=%ld\n", tid, memfd); gr_proc_abandon(rec); __atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE); return 0; }
 	if (LINUX_SYSCALL(__NR_ftruncate, memfd, total) < 0) {
 		__simple_fprintf(2, "[dring-attach-fail] ftruncate tid=%d bytes=%llu\n", tid, (unsigned long long)total);
