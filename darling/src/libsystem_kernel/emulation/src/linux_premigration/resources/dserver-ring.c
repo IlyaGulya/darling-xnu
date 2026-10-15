@@ -49,7 +49,11 @@
 #include <stdbool.h>
 
 extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ n);
-extern char* getenv(const char* name); // the environment, for the diagnostic hatches only
+// NO `getenv` HERE, ON PURPOSE. Every environment read this unit makes is on a path the DYLD IMAGE runs
+// during bootstrap, where the image's own `environ` is still NULL and `getenv` dereferences it. The one
+// accessor (`__gr_bootstrap_env`, defined next to `__plane_steps_enabled`) does it the way this file's
+// other bootstrap reads already do: /proc/self/environ through raw syscalls. MEASURED 2026-10-15: the
+// spawned build-service child died of SIGSEGV inside dyld's `getenv`, called from `gr_plane_attach_enabled`.
 
 // The generated ring_attach wrapper.
 extern int dserver_rpc_ring_attach(int ring_fd, uint64_t mapping_size, uint32_t* out_reject_reason, int* out_wake_fd);
@@ -345,6 +349,102 @@ static int __plane_steps_enabled(void) {
 		}
 	}
 	return cached;
+}
+
+// BOOTSTRAP-SAFE ENVIRONMENT LOOKUP: the ONLY environment read the hatches in this file may use.
+//
+// WHY. The lane/plane/fd-courier hatches are consulted from the DYLD IMAGE's own bootstrap, where `getenv`
+// cannot be used: `dyldbootstrap::start` calls `rebaseDyld`, which calls `mach_init`, which makes its first
+// mach trap (`task_self_trap`) -- and that trap's lane attach reaches `gr_plane_attach_enabled` BEFORE
+// `dyld::_main` establishes the program vars, so the image's `environ` is still NULL there and `getenv`
+// dereferences NULL. MEASURED 2026-10-15 (two runs, byte-identical offsets): the child xcodebuild spawned
+// for its build service died of SIGSEGV -- SEGV_MAPERR, si_addr=0, instruction `mov (%rax),%rdx` at dyld
+// `getenv + 0x22` (file+0x370d62), rdi = the string "DARLING_GUEST_PLANE_ATTACH_OFF" at dyld vm 0x15e384
+// -- with the caller chain `gr_plane_attach_enabled + 0x10` <- `gr_attach_lane + 0x4d2` <-
+// `gr_lane_for_this_thread_named + 0x2ce` <- `gr_port_trap + 0x1e` <- `__dserver_ring_task_self_trap` <-
+// `__task_self_trap_rpc` <- `cached_self_port_get` <- `task_self_trap_impl` <- `_darling_mach_syscall` <-
+// `mach_init` <- `rebaseDyld` <- `dyldbootstrap::start` <- `_dyld_start`. The whole child died before it
+// could serve, and its parent never learned (evidence/progress-collapse-rung).
+//
+// HOW. The same read `__plane_steps_enabled` above already performs (that function's own comment says this
+// path is reached during bootstrap and that it scans /proc/self/environ instead of calling getenv): one
+// openat/read/close of /proc/self/environ with the raw-syscall helper, then an EXACT entry-start match on
+// `NAME=`. A substring match is what the removed guest parser got wrong, so this one is anchored at an
+// entry start.
+//
+// RETURN. 1 = the value was copied into `out` (NUL-terminated, truncated to `outsz`-1 if needed);
+//         0 = the environment WAS read and the name is absent;
+//        -1 = the environment could not be read here. The caller keeps its DEFAULT and may retry later;
+//             pinning a default on an unreadable environment would turn a transient failure into a
+//             silently disabled hatch.
+//
+// The buffer is shared: two racing readers can only interleave two reads of the SAME process environment,
+// so a race cannot produce a wrong value. On a non-x86_64 build the raw-syscall helper is inert (see its
+// own `#else`), so this returns -1 and the hatches keep their product defaults; that limitation is stated
+// rather than hidden, and the measured platform of this ladder is x86_64.
+static int __gr_bootstrap_env(const char* name, char* out, __SIZE_TYPE__ outsz) {
+#ifdef __x86_64__
+	static char buf[8192];
+	__SIZE_TYPE__ namelen = 0;
+
+	long fd = __plane_step_sys4(257 /* openat */, -100 /* AT_FDCWD */, (long)"/proc/self/environ", 0, 0);
+	if (fd < 0) {
+		return -1;
+	}
+	long n = __plane_step_sys4(0 /* read */, fd, (long)buf, (long)(sizeof(buf) - 1), 0);
+	(void)__plane_step_sys4(3 /* close */, fd, 0, 0, 0);
+	if (n <= 0) {
+		return -1;
+	}
+	buf[n] = '\0';
+
+	while (name[namelen] != '\0') {
+		++namelen;
+	}
+	if (namelen == 0) {
+		return 0;
+	}
+
+	for (long i = 0; i + (long)namelen < n; ++i) {
+		__SIZE_TYPE__ j;
+		int ok = 1;
+
+		if (i != 0 && buf[i - 1] != '\0') {
+			continue; // only an ENTRY START can carry NAME=
+		}
+		for (j = 0; j < namelen; ++j) {
+			if (buf[i + (long)j] != name[j]) {
+				ok = 0;
+				break;
+			}
+		}
+		if (!ok || buf[i + (long)namelen] != '=') {
+			continue;
+		}
+		{
+			const char* value = &buf[i + (long)namelen + 1];
+			__SIZE_TYPE__ vlen = 0;
+
+			while ((i + (long)namelen + 1 + (long)vlen) < n && value[vlen] != '\0') {
+				++vlen;
+			}
+			if (vlen > outsz - 1) {
+				vlen = outsz - 1;
+			}
+			for (j = 0; j < vlen; ++j) {
+				out[j] = value[j];
+			}
+			out[vlen] = '\0';
+		}
+		return 1;
+	}
+	return 0;
+#else
+	(void)name;
+	(void)out;
+	(void)outsz;
+	return -1;
+#endif
 }
 
 static int __dserver_ring_env_cache_ready = 0;
@@ -741,7 +841,22 @@ static int gr_plane_attach_enabled(void) {
 	// owner and a page that belongs to another process is abandoned for a fresh one (see the accessor).
 	// MEASURED with the route live: full regression GREEN, `attach_route_refused=0`, `wait_fd=0`, every
 	// transaction completes. The hatch turns it off for a controlled datagram comparison.
-	return (getenv("DARLING_GUEST_PLANE_ATTACH_OFF") == NULL) ? 1 : 0;
+	//
+	// The hatch is read with __gr_bootstrap_env and NOT with getenv: this function is called from the dyld
+	// image's `mach_init` (through gr_attach_lane <- gr_port_trap), where the image's `environ` is still
+	// NULL; that getenv is the measured SIGSEGV that killed the spawned build service. Cached after a
+	// resolved read (the value cannot change for a process incarnation) and left unresolved while the
+	// environment cannot be read, so the default is never pinned by a transient failure.
+	static int cached = -1;
+	if (cached < 0) {
+		char value[8];
+		int r = __gr_bootstrap_env("DARLING_GUEST_PLANE_ATTACH_OFF", value, sizeof(value));
+		if (r < 0) {
+			return 1; // unreadable here: the product default, not pinned
+		}
+		cached = (r == 1) ? 0 : 1;
+	}
+	return cached;
 }
 static uint64_t gr_fd_courier_send_attempts = 0;
 static uint64_t gr_fd_courier_no_address = 0;
@@ -787,15 +902,19 @@ static unsigned int gr_fd_courier_address_len(const struct gr_courier_address* a
 // perf#30 FD-COURIER MUTATIONS. Each mode produces one of the failure shapes the server must reject,
 // so the reject paths are exercised by a real descriptor rather than asserted in prose. Env-gated and
 // single-mode; an unset hatch is the product path, byte for byte.
+// Read with __gr_bootstrap_env, not getenv: the courier connect runs inside the same bootstrap where the
+// image's `environ` is still NULL (the measured SIGSEGV this file's accessor exists for).
 static const char* gr_fd_courier_mutation(void) {
-	static const char* mode = NULL;
+	static char mode[64];
 	static int resolved = 0;
 	if (!resolved) {
-		const char* value = getenv("DARLING_GUEST_COURIER_MUTATE");
-		mode = value;
+		int r = __gr_bootstrap_env("DARLING_GUEST_COURIER_MUTATE", mode, sizeof(mode));
+		if (r < 0) {
+			return NULL; // not readable yet: the product path, and a later call may still resolve it
+		}
 		resolved = 1;
 	}
-	return mode;
+	return (mode[0] != '\0') ? mode : NULL;
 }
 
 // One sendmsg of one descriptor with an explicit envelope. Returns true when the message went out.
@@ -3079,7 +3198,10 @@ int __dserver_plane_urgent_publish(uint32_t op, uint64_t p0, uint64_t p1, uint64
 	return -1;   // pool full: the caller falls back
 }
 
-static const char* __dserver_ring_env_cache = NULL;
+// The TID-mutate hatch's value is copied into this buffer (the accessor's own buffer is not stable across
+// calls), and `__dserver_ring_env_cache` points at it. Empty means "unset".
+static char __dserver_ring_env_value[16] = { 0 };
+static const char* __dserver_ring_env_cache = __dserver_ring_env_value;
 /* A BUSY PLANE SLOT IS A TRANSIENT, SO THE RETRY LIVES IN ONE PLACE (dar-4cp9). MEASURED: thirteen call sites
  * in this tree publish to the plane and fall back to the datagram when it answers -1, and each fallback is a
  * correctness cliff under the hard socket gate -- the datagram is denied, the call never runs, and on a boot
@@ -3309,8 +3431,23 @@ plane_request_again:
 		// behind a hatch so it can be exercised on demand and never in an acceptance run.
 		const char* mutate = NULL;
 		if (__dserver_ring_env_cache_ready == 0) {
-			__dserver_ring_env_cache = getenv("DARLING_GUEST_PLANE_TID_MUTATE");
-			__dserver_ring_env_cache_ready = 1;
+			// Same bootstrap rule as the other hatches: this publisher runs from the dyld image's lane
+			// attach, where getenv would dereference a NULL environment (the measured SIGSEGV).
+			char value[16];
+			int r = __gr_bootstrap_env("DARLING_GUEST_PLANE_TID_MUTATE", value, sizeof(value));
+			if (r >= 0) {
+				if (r == 1 && value[0] != '\0') {
+					__SIZE_TYPE__ i = 0;
+					while (i < sizeof(__dserver_ring_env_value) - 1 && value[i] != '\0') {
+						__dserver_ring_env_value[i] = value[i];
+						++i;
+					}
+					__dserver_ring_env_value[i] = '\0';
+				} else {
+					__dserver_ring_env_value[0] = '\0';
+				}
+				__dserver_ring_env_cache_ready = 1;
+			}
 		}
 		mutate = __dserver_ring_env_cache;
 		page->request_tid = (mutate != NULL && mutate[0] == '1') ? (realTid + 7919) : realTid;
