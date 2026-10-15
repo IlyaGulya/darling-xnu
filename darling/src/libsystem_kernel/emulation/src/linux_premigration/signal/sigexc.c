@@ -152,7 +152,7 @@ static void handle_rt_signal(int signum)
  * contains the fault address, turns "addr=0x..." into "image+offset next to the file name", which is what makes
  * the next question a symbol lookup instead of a guess. Raw syscalls only: this runs in a raw handler. */
 static void
-sigexc_report_fault_map(unsigned long addr)
+sigexc_report_map(unsigned long addr, const char* tag)
 {
 	extern void __simple_fprintf(int, const char*, ...);
 	/* NOT the altstack: the handler is RUNNING on it. A separate static buffer is required. */
@@ -191,7 +191,7 @@ sigexc_report_fault_map(unsigned long addr)
 					}
 				}
 				if (s && addr >= s && addr < t) {
-					__simple_fprintf(2, "[sigexc-fault-map %s]\n", p);
+					__simple_fprintf(2, "[%s %s]\n", tag, p);
 					*e = save;
 					(void)LINUX_SYSCALL(__NR_close, fd);
 					return;
@@ -205,6 +205,222 @@ sigexc_report_fault_map(unsigned long addr)
 		}
 	}
 	(void)LINUX_SYSCALL(__NR_close, fd);
+}
+
+/* Fault-free read of the guest's OWN memory: /proc/self/mem via pread64 returns an error for an unmapped
+ * page instead of taking a nested fault inside a raw handler. One fd per process. */
+static long
+sigexc_read_self(unsigned long addr, void* buf, unsigned long nbytes)
+{
+	static int memfd = -2;
+	if (memfd == -2) {
+		memfd = (int)LINUX_SYSCALL(__NR_openat, -100, (const char*)"/proc/self/mem", 0, 0);
+	}
+	if (memfd < 0) {
+		return memfd;
+	}
+	return (long)LINUX_SYSCALL(__NR_pread64, memfd, buf, nbytes, (long)addr);
+}
+
+/* LOCATE THE SOURCE OF A KERNEL-FORCED SIGNAL'S BAD ADDRESS (rung 2026-10-15).
+ * MEASURED: the `-xcb` arm's SIGSEGV is `SI_KERNEL`/`addr=0` from a user-mode #GP at
+ * `libunwind::LocalAddressSpace::get64+0x10` (`movq (%rax),%rax`) whose ADDRESS REGISTER holds a
+ * NON-CANONICAL value; the unwinder computed that address from a register whose top 16 bits are 0x1000
+ * over an otherwise stack-like pointer. `si_addr` is 0 and no mapping owns the fault address, so the
+ * value's *slot* is the only remaining evidence: scan this thread's own stack for the exact value and
+ * print, for each hit, the two words that follow it -- for a saved {rbp, return-address} pair the second
+ * one names the frame that wrote it. Bounded: one scan per fatal signal per process. */
+static void
+sigexc_scan_stack_for(unsigned long needle, unsigned long rsp)
+{
+	static unsigned long window[1024];   /* 8 KiB chunks, NOT the altstack: the handler runs on it */
+	unsigned long lo, hi, a;
+	int hits = 0;
+	if (rsp == 0 || needle == 0) {
+		return;
+	}
+	lo = (rsp - 0x4000) & ~0x7UL;
+	hi = (rsp + 0x8000) & ~0x7UL;
+	for (a = lo; a < hi && hits < 6; a += sizeof(window)) {
+		long got = sigexc_read_self(a, window, sizeof(window));
+		if (got <= 0) {
+			continue;
+		}
+		unsigned long n = (unsigned long)got / 8;
+		for (unsigned long i = 0; i + 2 < n; ++i) {
+			int exact = (window[i] == needle);
+			/* The unwinder computed the bad address from a register, so the SLOT holds the cursor's RBP,
+			 * whose top 16 bits carry the same 0x1000 tag over a stack-like low 48 bits. Match the tag too. */
+			int tagged = (((unsigned long long)window[i] >> 48) == 0x1000ULL);
+			if (exact || tagged) {
+				++hits;
+				__simple_fprintf(2,
+					"[sigexc-badaddr-slot at=%p kind=%s value=%p next1=%p next2=%p rsp=%p]\n",
+					(void*)(a + i * 8), exact ? "exact" : "tagged",
+					(void*)(uintptr_t)window[i],
+					(void*)(uintptr_t)window[i + 1], (void*)(uintptr_t)window[i + 2],
+					(void*)(uintptr_t)rsp);
+				/* WHAT THE VALUE POINTS AT: if it is a saved frame pointer, the words at its LOW 48
+				 * BITS are {saved bp, return address} and the second one names the function whose frame
+				 * pointer carries the foreign top 16 bits. */
+				{
+					unsigned long low = window[i] & 0xFFFFFFFFFFFFULL;
+					unsigned long at[3];
+					at[0] = 0; at[1] = 0; at[2] = 0;
+					long g2 = sigexc_read_self(low, at, sizeof(at));
+					__simple_fprintf(2,
+						"[sigexc-badaddr-deref at=%p low=%p read=%ld w0=%p w1=%p w2=%p]\n",
+						(void*)(a + i * 8), (void*)(uintptr_t)low, g2,
+						(void*)(uintptr_t)at[0], (void*)(uintptr_t)at[1], (void*)(uintptr_t)at[2]);
+					if (at[1] >= 0x1000UL && at[1] < 0x800000000000UL) {
+						sigexc_report_map(at[1], "sigexc-deref-map");
+					}
+				}
+				if (hits >= 6) {
+					break;
+				}
+			}
+		}
+	}
+	if (!hits) {
+		__simple_fprintf(2, "[sigexc-badaddr-slot none-in-window rsp=%p lo=%p hi=%p]\n",
+			(void*)(uintptr_t)rsp, (void*)(uintptr_t)lo, (void*)(uintptr_t)hi);
+	}
+}
+
+/* IN-GUEST MEASUREMENT OF THE KERNEL'S PER-THREAD SIGNAL STACK (rung 2026-10-15).
+ * `sas_ss_sp`/`sas_ss_size` are kernel-internal: in neither /proc nor a core, so the recorded lead ("is the
+ * alternate signal stack laid out for the faulting thread, and did sigexc_thread_setup()'s mmap succeed?")
+ * cannot be answered from outside. They ARE observable from inside, two independent ways, and this probe
+ * prints both for the thread that actually received a fatal signal:
+ *   (a) `ctxt->uc_stack` -- the ucontext of THIS frame: the kernel fills it with __save_altstack(), i.e.
+ *       {sas_ss_sp, sas_ss_size, sas_ss_flags(sp)} for the faulting thread as the kernel saw it at delivery;
+ *   (b) `sigaltstack(NULL, &cur)` -- the live per-thread state, read by the thread itself.
+ * Plus the interrupted rip/rsp and the GPRs: a kernel-FORCED signal (SI_KERNEL) has addr=0 and no mapping
+ * line, so the register state at the trap is what names the event. Bounded: one line per fatal signal. */
+static void
+sigexc_report_delivery(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+{
+	struct bsd_stack cur;
+	cur.ss_sp = NULL;
+	cur.ss_size = 0;
+	cur.ss_flags = -1;
+	long live_ret = sys_sigaltstack(NULL, &cur);
+
+	unsigned long rip = 0, rsp = 0;
+	unsigned long usp = 0, uss = 0;
+	int ufl = -1;
+	if (ctxt != NULL) {
+#if defined(__x86_64__)
+		rip = (unsigned long)(uintptr_t)ctxt->uc_mcontext.gregs.rip;
+		rsp = (unsigned long)(uintptr_t)ctxt->uc_mcontext.gregs.rsp;
+#else
+		rip = (unsigned long)(uintptr_t)(unsigned int)ctxt->uc_mcontext.gregs.eip;
+		rsp = (unsigned long)(uintptr_t)(unsigned int)ctxt->uc_mcontext.gregs.esp;
+#endif
+		usp = (unsigned long)(uintptr_t)ctxt->uc_stack.ss_sp;
+		uss = (unsigned long)ctxt->uc_stack.ss_size;
+		ufl = ctxt->uc_stack.ss_flags;
+	}
+	__simple_fprintf(2,
+		"[sigexc-deliver-stk sig=%d code=%d addr=%p tid=%d rip=%p rsp=%p live_ret=%ld live_ss_sp=%p live_ss_size=%lu live_ss_flags=%d uc_ss_sp=%p uc_ss_size=%lu uc_ss_flags=%d]\n",
+		linux_signum, info ? (int)info->si_code : -1,
+		info ? (void*)(uintptr_t)info->si_addr : (void*)0,
+		(int)LINUX_SYSCALL(__NR_gettid), (void*)(uintptr_t)rip, (void*)(uintptr_t)rsp,
+		live_ret, cur.ss_sp, (unsigned long)cur.ss_size, cur.ss_flags,
+		(void*)(uintptr_t)usp, uss, ufl);
+	sigexc_report_map(rip, "sigexc-fault-map");
+
+	/* The GPRs of the INTERRUPTED context. For a kernel-FORCED signal (SI_KERNEL/addr=0) si_addr carries
+	 * nothing, so the only statement of the event is the register state at the trap: a user-mode #GP on a
+	 * memory operand means the ADDRESS register holds a non-canonical value, and printing it names the
+	 * event concretely instead of by inference. */
+	if (ctxt != NULL) {
+#if defined(__x86_64__)
+		__simple_fprintf(2,
+			"[sigexc-fatal-regs sig=%d tid=%d rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p]\n",
+			linux_signum, (int)LINUX_SYSCALL(__NR_gettid),
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rax,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rbx,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rcx,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rdx,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rsi,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rdi,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rbp,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r8,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r9,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r10,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r11,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r12,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r13,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r14,
+			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.r15);
+		/* The #GP address register is non-canonical (no mapping can own it), so the slot that holds it is
+		 * the only evidence of where the unwinder got it. */
+		sigexc_scan_stack_for((unsigned long)(uintptr_t)ctxt->uc_mcontext.gregs.rax, rsp);
+
+		/* The faulting frame's own stack words, plus the mapping each one belongs to: the interruption is
+		 * inside `get64`, so word 1 IS that function's return address (its caller, named by the mapping),
+		 * and the words after it are the unwinder's own frames. */
+		{
+			static unsigned long frame_words[16];
+			long got = sigexc_read_self(rsp, frame_words, sizeof(frame_words));
+			if (got > 0) {
+				unsigned long n = (unsigned long)got / 8;
+				__simple_fprintf(2, "[sigexc-fatal-stk rsp=%p n=%lu]\n", (void*)(uintptr_t)rsp, n);
+				for (unsigned long i = 0; i < n; ++i) {
+					__simple_fprintf(2, "[sigexc-fatal-stk w%lu=%p]\n", i,
+						(void*)(uintptr_t)frame_words[i]);
+				}
+				for (unsigned long i = 0; i < n && i < 8; ++i) {
+					if (frame_words[i] >= 0x1000UL && frame_words[i] < 0x800000000000UL) {
+						sigexc_report_map(frame_words[i], "sigexc-stk-map");
+					}
+				}
+			}
+		}
+		/* MANUAL FRAME-POINTER WALK from the interrupted frame. `get64`'s prologue is `push rbp; mov rsp,rbp`
+		 * with no further adjustment, so `rbp` IS the address of its own saved caller-rbp slot and `[rbp+8]`
+		 * is its return address (MEASURED against the disassembly: 52a0/52a1, fault at 52b0). Walking that
+		 * chain with fault-free /proc/self/mem reads reconstructs exactly the frame chain the UNWINDER was
+		 * walking, which is what decides whether the bogus value came from a real frame or from a misstep:
+		 * each link prints {saved bp, return address} and the mapping that owns the return address. */
+		{
+			unsigned long bp = (unsigned long)(uintptr_t)ctxt->uc_mcontext.gregs.rbp;
+			for (int i = 0; i < 24 && bp != 0; ++i) {
+				unsigned long two[2];
+				two[0] = 0;
+				two[1] = 0;
+				long got = sigexc_read_self(bp, two, 16);
+				if (got < 16) {
+					__simple_fprintf(2, "[sigexc-rbp-walk i=%d bp=%p STOP read=%ld]\n",
+						i, (void*)(uintptr_t)bp, got);
+					break;
+				}
+				__simple_fprintf(2, "[sigexc-rbp-walk i=%d bp=%p saved_bp=%p ret=%p]\n",
+					i, (void*)(uintptr_t)bp, (void*)(uintptr_t)two[0], (void*)(uintptr_t)two[1]);
+				if (two[1] >= 0x1000UL && two[1] < 0x800000000000UL) {
+					sigexc_report_map(two[1], "sigexc-walk-map");
+				}
+				if (two[0] == 0) {
+					__simple_fprintf(2, "[sigexc-rbp-walk END i=%d]\n", i);
+					break;
+				}
+				if (((unsigned long long)two[0] >> 48) == 0x1000ULL) {
+					__simple_fprintf(2, "[sigexc-rbp-walk TAGGED-LINK i=%d next=%p]\n",
+						i, (void*)(uintptr_t)two[0]);
+					break;
+				}
+				if (two[0] <= bp || two[0] - bp > 0x100000UL) {
+					__simple_fprintf(2, "[sigexc-rbp-walk UNREASONABLE-LINK i=%d from=%p to=%p]\n",
+						i, (void*)(uintptr_t)bp, (void*)(uintptr_t)two[0]);
+					break;
+				}
+				bp = two[0];
+			}
+		}
+#endif
+	}
 }
 
 void sigexc_setup(void)
@@ -365,6 +581,17 @@ void darling_sigexc_self(void)
 		.ss_flags = 0
 	};
 	sys_sigaltstack(&newstack, NULL);
+	{
+		/* PROCESS-ALTSTACK PROBE (rung 2026-10-15): the main thread's altstack is the static array, not
+		 * the per-thread mmap; print it too, with the readback the thread itself performs. */
+		struct bsd_stack cur;
+		cur.ss_sp = NULL; cur.ss_size = 0; cur.ss_flags = -1;
+		long rb_ret = sys_sigaltstack(NULL, &cur);
+		__simple_fprintf(2,
+			"[sigexc-pstack tid=%d ss_sp=%p ss_size=%lu rb_ret=%ld rb_sp=%p rb_size=%lu rb_flags=%d]\n",
+			(int)LINUX_SYSCALL(__NR_gettid), newstack.ss_sp, (unsigned long)newstack.ss_size,
+			rb_ret, cur.ss_sp, (unsigned long)cur.ss_size, cur.ss_flags);
+	}
 }
 
 long sigexc_set_restart(int linux_signum, bool restart)
@@ -457,7 +684,8 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 		static unsigned char reported_fatal[64];
 		if (linux_signum >= 0 && linux_signum < 64 && !reported_fatal[linux_signum]) {
 			reported_fatal[linux_signum] = 1;
-			sigexc_report_fault_map((unsigned long)(uintptr_t)info->si_addr);
+			sigexc_report_map((unsigned long)(uintptr_t)info->si_addr, "sigexc-fault-map");
+			sigexc_report_delivery(linux_signum, info, ctxt);
 			__simple_fprintf(2, "[sigexc-fatal sig=%d code=%d addr=%p pid=%d tid=%d]\n",
 				linux_signum, info ? (int)info->si_code : -1,
 				info ? (void*)(uintptr_t)info->si_addr : (void*)0,
@@ -833,16 +1061,50 @@ void sigexc_thread_setup(void)
 		.ss_flags = 0
 	};
 
+	void* mm = NULL;
 #if SIGALTSTACK_GUARD
-	newstack.ss_sp = (void*) sys_mmap(NULL, newstack.ss_size + 4096, PROT_READ | PROT_WRITE,
+	mm = (void*) sys_mmap(NULL, newstack.ss_size + 4096, PROT_READ | PROT_WRITE,
 			MAP_ANON | MAP_PRIVATE, -1, 0);
-	sys_mprotect(newstack.ss_sp, 4096, PROT_NONE);
-	newstack.ss_sp = (char*)newstack.ss_sp + 4096;
+	long prot_ret = (long) sys_mprotect(mm, 4096, PROT_NONE);
+	newstack.ss_sp = (char*)mm + 4096;
 #else
-	newstack.ss_sp = (void*) sys_mmap(NULL, newstack.ss_size, PROT_READ | PROT_WRITE,
+	mm = (void*) sys_mmap(NULL, newstack.ss_size, PROT_READ | PROT_WRITE,
 			MAP_ANON | MAP_PRIVATE, -1, 0);
+	long prot_ret = 0;
+	newstack.ss_sp = mm;
 #endif
-	sys_sigaltstack(&newstack, NULL);
+	long set_ret = (long) sys_sigaltstack(&newstack, NULL);
+
+	/* THREAD-ALTSTACK PROBE (rung 2026-10-15). This is the ONLY per-thread altstack the process ever
+	 * installs (bsdthread_register.c calls it from both thread entry points), and its mmap result was
+	 * UNCHECKED -- a failed mmap would install ss_sp=0x1000/ss_size=48K, which sigaltstack() ACCEPTS and
+	 * which makes every SA_ONSTACK delivery write its frame into an unmapped page. So print the mmap
+	 * result, the install result, and the readback the thread itself performs. Bounded per process. */
+	{
+		static int emitted_tstack = 0;
+		if (emitted_tstack < 40) {
+			++emitted_tstack;
+			struct bsd_stack cur;
+			cur.ss_sp = NULL; cur.ss_size = 0; cur.ss_flags = -1;
+			long rb_ret = sys_sigaltstack(NULL, &cur);
+			__simple_fprintf(2,
+				"[sigexc-tstack seq=%d tid=%d mmap=%p size=%lu prot_ret=%ld set_ret=%ld ss_sp=%p rb_ret=%ld rb_sp=%p rb_size=%lu rb_flags=%d]\n",
+				emitted_tstack, (int)LINUX_SYSCALL(__NR_gettid), mm,
+				(unsigned long)(newstack.ss_size + 4096), prot_ret, set_ret,
+				newstack.ss_sp, rb_ret, cur.ss_sp, (unsigned long)cur.ss_size, cur.ss_flags);
+		}
+	}
+
+	if (set_ret < 0) {
+		/* A thread with NO alternate stack is a thread whose SA_ONSTACK deliveries the kernel cannot
+		 * place on a stack of our choosing. That is a real (if degraded) condition, not a silent one. */
+		static int emitted_tstack_fail = 0;
+		if (emitted_tstack_fail < 8) {
+			++emitted_tstack_fail;
+			__simple_fprintf(2, "[sigexc-tstack-FAIL tid=%d set_ret=%ld ss_sp=%p]\n",
+				(int)LINUX_SYSCALL(__NR_gettid), set_ret, newstack.ss_sp);
+		}
+	}
 }
 
 void sigexc_thread_exit(void)

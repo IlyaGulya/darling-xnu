@@ -11,6 +11,7 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 long sys_pthread_kill(int thread_port, int sig)
 {
@@ -35,6 +36,20 @@ long sys_pthread_kill(int thread_port, int sig)
 	}
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
+
+	/* pthread_kill PROBE (rung 2026-10-15). `abort()`/`__abort()` raise SIGABRT through this call and the
+	 * process survived BOTH raises (no `[sigexc-fatal sig=6 ...]`, no death), so the raise -- not the raised
+	 * signal's delivery -- is the thing to measure. It is the one call whose answer distinguishes "the signal
+	 * was refused here" from "the signal was accepted and lost later". Bounded per process. */
+	{
+		static int emitted = 0;
+		if (emitted < 16) {
+			++emitted;
+			__simple_fprintf(2, "[pthread-kill pid=%d tid=%d port=%d bsd_sig=%d linux_sig=%d plane=%d ret=%d]\n",
+				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), thread_port, sig,
+				signum_bsd_to_linux(sig), planeStatus, ret);
+		}
+	}
 
 	return ret;
 }
