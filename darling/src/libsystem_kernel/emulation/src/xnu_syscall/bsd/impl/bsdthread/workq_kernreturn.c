@@ -74,10 +74,23 @@ static int workq_parked_prio[WQ_MAX_THREADS];
  * on the REUSE side (that print is commented out), so a guest that stops handing
  * kevents to an idle worker is indistinguishable from one that never asked, and a
  * worker that parks is indistinguishable from one that was never woken. Each site
- * speaks at most WQ_TRACE_LIMIT times so a hot path cannot flood the run log. */
+ * speaks at most WQ_TRACE_LIMIT times so a hot path cannot flood the run log.
+ *
+ * GATED OFF IN A PRODUCTION BUILD (DARLING_GUEST_STREAM_PROBES), like the open/create/cancel probes.
+ * MEASURED 2026-10-16 (evidence/ios-ci-rung/toolpath-out): these write the guest process's OWN STDOUT
+ * (__simple_printf is fd 1), and a tool that DISCOVERS another tool by CAPTURING a helper's stdout reads
+ * the marker as the answer -- `xcrun --find clang` printed `[tc-wq op=0x400 aff=24 pid=...]` on stdout, so
+ * clang's driver ran `can't exec '[tc-wq op=0x400 aff=24 pid=...]' (errno=No such file or directory)`, and
+ * `clang --version` exited 71 (EX_OSERR) with an EMPTY stdout. The counter below bounds a hot path; it does
+ * NOT keep a marker off a stream that is DATA for another program. Build with -DDARLING_GUEST_STREAM_PROBES=1
+ * to re-enable; the default emits nothing and contains none of these strings. */
+#if DARLING_GUEST_STREAM_PROBES
 #define WQ_TRACE_LIMIT 40
 #define WQ_TRACE(n) (++(n) <= WQ_TRACE_LIMIT)
 static int wq_trace_entry, wq_trace_reuse, wq_trace_park, wq_trace_kevret;
+#else
+#define WQ_TRACE(n) (0)
+#endif
 extern int getpid(void);
 
 TAILQ_HEAD(tailhead, parked_thread) workq_parked_head = TAILQ_HEAD_INITIALIZER(workq_parked_head);
@@ -133,8 +146,10 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 	// __simple_printf("workq_kernreturn: 0x%x, %p, 0x%x, 0x%x\n", options, item, affinity, prio);
 
 	// item is only used with WQOPS_QUEUE_ADD
+#if DARLING_GUEST_STREAM_PROBES
 	if (WQ_TRACE(wq_trace_entry))
 		__simple_printf("[tc-wq op=0x%x aff=%d pid=%d]\n", options, affinity, (int)getpid());
+#endif
 	switch (options)
 	{
 		case WQOPS_THREAD_KEVENT_RETURN:
@@ -143,9 +158,11 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			int nkevents = affinity;
 			
 			// __simple_printf("kevent return, obj=%p, nkevents=%d\n", wq_event, nkevents);
+#if DARLING_GUEST_STREAM_PROBES
 			if (WQ_TRACE(wq_trace_kevret))
 				__simple_printf("[tc-wq-kevret nkev=%d pend=%d pid=%d]\n",
 					nkevents, wq_event_pending != NULL, (int)getpid());
+#endif
 
 			if (wq_event_pending != NULL)
 			{
@@ -194,8 +211,10 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 
 			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
 			// and wakes us up
+#if DARLING_GUEST_STREAM_PROBES
 			if (WQ_TRACE(wq_trace_park))
 				__simple_printf("[tc-wq-park pid=%d]\n", (int)getpid());
+#endif
 			if (!sem_down(&me.sem, 15))
 			{
 				// Make sure we haven't just been woken up before locking the queue
@@ -274,8 +293,10 @@ resume_thread: // we want the thread to resume, but it might be just to die
 
 					// Resume an existing thread
 					// __simple_printf("Resuming thread %d\n", id);
+#if DARLING_GUEST_STREAM_PROBES
 					if (WQ_TRACE(wq_trace_reuse))
 						__simple_printf("[tc-wq-reuse prio=%d pid=%d]\n", prio, (int)getpid());
+#endif
 
 					thread->flags = flags;
 					thread->event = wq_event;
@@ -296,7 +317,9 @@ resume_thread: // we want the thread to resume, but it might be just to die
 				wq_event_pending = wq_event;
 
 				extern int getpid(void);
+#if DARLING_GUEST_STREAM_PROBES
 	__simple_printf("[tc-workq pid=%d entry=%p]\n", (int)getpid(), wqueue_entry_point_wrapper);
+#endif
 				__darling_thread_create(512*1024, pthread_obj_size, wqueue_entry_point_wrapper, 0,
 						(wq_event != NULL) ? wq_event->events : NULL, flags,
 						(wq_event != NULL) ? wq_event->nevents : 0,
