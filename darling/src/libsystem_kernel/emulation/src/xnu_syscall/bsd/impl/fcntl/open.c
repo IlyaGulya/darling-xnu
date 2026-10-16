@@ -28,7 +28,14 @@ extern int strcmp(const char *s1, const char *s2);
  * run being measured got SHORTER, because a probe that adds an emulated syscall to the code it measures is not
  * a neutral observer. The address of a local buffer costs nothing and is distinct per thread and per frame.
  *
- * rax uses LINUX numbering: write is 1. See scripts/guest-probe.h -- a wrong number here is silent. */
+ * rax uses LINUX numbering: write is 1. See scripts/guest-probe.h -- a wrong number here is silent.
+ *
+ * GATED OFF IN A PRODUCTION BUILD (DARLING_GUEST_STREAM_PROBES). MEASURED 2026-10-16 (evidence/ios-ci-rung):
+ * these probes are unconditional and write to the guest process's OWN fd 2, so a guest command with `2>file`
+ * had its stderr filled with runtime diagnostics -- 170 lines for a single `cat` -- and a probe that cannot
+ * be switched off is a diagnostic in the product, not an instrument. A build that wants them defines
+ * DARLING_GUEST_STREAM_PROBES=1; the default emits nothing and contains none of the strings. */
+#if DARLING_GUEST_STREAM_PROBES
 static void __open_probe(const char *tag, int digit) {
 	char buf[64];
 	int n = 0;
@@ -62,18 +69,22 @@ static void __open_probe(const char *tag, int digit) {
 		__asm__ volatile("syscall" : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx) : : "rcx", "r11", "memory");
 	}
 }
-
+#else
+#define __open_probe(tag, digit) ((void) 0)
+#endif
 
 
 /* WHICH PATH IS BEING OPENED. MEASURED: one process opens files in a loop (40+ opens on one sp) and never reaches the
  * workload's first print, and the stage marks name only who called open, never what for -- so the loop could not be
  * attributed to a loader search, a retry, or a wrong root. The tag is a literal; the path bytes follow it in the SAME
- * single write, so the probe still adds no syscall per call and cannot write twice.
+ * single write, so the probe still adds no syscall per call and cannot write twice. Gated with the open probes
+ * above (DARLING_GUEST_STREAM_PROBES).
  *
  * The buffer holds the WHOLE path now. MEASURED: at 44 characters the T4 linker's reads all came out as
  * "/Volumes/SystemRoot/home/ilyagulya/work/loca..." -- enough to say "the Xcode tree" and nothing about
  * WHICH file, which is exactly the question the probe exists to answer when a link stops between two
  * opens. A longer static buffer costs nothing on a path that already writes one line per open. */
+#if DARLING_GUEST_STREAM_PROBES
 static void __open_path_probe(const char *path) {
 	char buf[300];
 	int n = 0, i;
@@ -89,6 +100,9 @@ static void __open_path_probe(const char *path) {
 		__asm__ volatile("syscall" : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx) : : "rcx", "r11", "memory");
 	}
 }
+#else
+#define __open_path_probe(path) ((void) 0)
+#endif
 
 long sys_open(const char* filename, int flags, unsigned int mode)
 {

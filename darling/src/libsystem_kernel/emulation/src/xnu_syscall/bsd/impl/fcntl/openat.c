@@ -42,7 +42,11 @@ long sys_openat(int fd, const char* filename, int flags, unsigned int mode)
  * run being measured got SHORTER, because a probe that adds an emulated syscall to the code it measures is not
  * a neutral observer. The address of a local buffer costs nothing and is distinct per thread and per frame.
  *
- * rax uses LINUX numbering: write is 1. See scripts/guest-probe.h -- a wrong number here is silent. */
+ * rax uses LINUX numbering: write is 1. See scripts/guest-probe.h -- a wrong number here is silent.
+ *
+ * GATED OFF IN A PRODUCTION BUILD (DARLING_GUEST_STREAM_PROBES): unconditional, on the guest process's own
+ * fd 2, on EVERY openat -- measured filling a redirected stderr with 170 lines for a single `cat`. */
+#if DARLING_GUEST_STREAM_PROBES
 static void __at_probe(const char *tag, int digit) {
 	char buf[64];
 	int n = 0;
@@ -76,6 +80,11 @@ static void __at_probe(const char *tag, int digit) {
 		__asm__ volatile("syscall" : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx) : : "rcx", "r11", "memory");
 	}
 }
+
+
+#else
+#define __at_probe(tag, digit) ((void) 0)
+#endif
 
 
 long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int mode)
@@ -116,8 +125,10 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
 			 * `planeStatus % 10`, so a boot failure on /dev/console could not be told -1 (nothing published, the
 			 * datagram fallback is expected) from a real server answer such as -2, -3 or -16 -- and those need
 			 * opposite fixes. One raw line, with the full status and both reply words, makes the path readable. */
+#if DARLING_GUEST_STREAM_PROBES
 			__simple_fprintf(2, "[console-path] plane-status=%d reply0=%d reply1=%d\n",
 				(int)planeStatus, (int)(int32_t)(uint32_t)reply0, (int)(int32_t)(uint32_t)reply1);
+#endif
 			if (planeStatus != -1) {
 				if (planeStatus == 0 && reply1 != 0) {
 					int resolved = __dserver_fd_courier_receive(reply1);

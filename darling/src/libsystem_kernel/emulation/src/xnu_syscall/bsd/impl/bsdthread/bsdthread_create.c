@@ -99,7 +99,9 @@ long sys_bsdthread_create(void* thread_start, void* arg,
 	__simple_printf("[bsc pre-clone stack=%p]\n", stack);
 	ret = darling_thread_create((void**) stack, pthread_entry_point_wrapper, thread_start,
 			arg, stacksize, flags);
+#if DARLING_GUEST_STREAM_PROBES
 	__simple_printf("[bsc post-clone ret=%d pthread=%p]\n", ret, pthread);
+#endif
 #else
 	// perf#30 DIAGNOSIS: THIS is the branch this build compiles (`-DBSDTHREAD_WRAP_LINUX_PTHREAD`, measured in
 	// build.ninja), so the marks above are compiled out and this call is where the guest's second pthread_create
@@ -111,7 +113,9 @@ long sys_bsdthread_create(void* thread_start, void* arg,
 			pthread_entry_point_wrapper, thread_start, arg, (uintptr_t) stack, flags,
 			&callbacks, pthread);
 	__bsc_mark("[bsc post-loader rv=", (unsigned long)(uintptr_t)rv, (unsigned long)0);
+#if DARLING_GUEST_STREAM_PROBES
 	__simple_printf("[bsc wrap post rv=%p]\n", rv);
+#endif
 	return rv;
 #endif
 

@@ -61,23 +61,24 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 	pthread_entry_point = (bsdthread_entry_t) thread_start;
 	wqueue_entry_point = (bsdwqthread_entry_t) wqthread;
 	g_pth_regdata = *pth_regdata;
+#if DARLING_BSDTHREAD_REG_RECORD
 	{
-		// REGISTRATION RECORD (bounded, on fd 2): the new thread's TSD base is established only when the
-		// process's registered tsd_offset is non-zero, so whether a process registered AT ALL, and with
-		// which offset, decides whether its threads can run guest code without faulting at tsd+8. Printing
-		// it here makes that a measurement.
+		// REGISTRATION RECORD (compile-time gated, bounded). It is only compiled into a build that asks for
+		// it (-DDARLING_BSDTHREAD_REG_RECORD=1); a production build emits nothing here.
 		//
-		// WHY fd 2 AND NOT fd 1, MEASURED 2026-10-16 (evidence/ios-ci-rung): __simple_printf writes to the
-		// process's OWN stdout, so a guest `cat > contents.xcworkspacedata <<EOF` wrote this line INTO the
-		// file, ahead of the XML, and Xcode's project loader then refused the file ("Unable to read project
-		// ... Could not open workspace file at .../contents.xcworkspacedata"). The same mechanism put the
-		// line where a harness expected a digest (`installed-sha=[reg pid=1486829 ...]`). The diagnostic
-		// stream of this runtime is fd 2 (see the open probes in fcntl/open.c), so this record follows it
-		// and cannot alter the bytes a guest command writes to stdout.
+		// WHY IT IS NOT UNCONDITIONAL, MEASURED 2026-10-16 (evidence/ios-ci-rung): __simple_printf writes to
+		// the PROCESS'S OWN fd 1, so a guest started with stdout redirected to a file wrote this line INTO
+		// that file: `cat > contents.xcworkspacedata <<EOF` installed the record ahead of the XML and Xcode's
+		// project loader refused the file ("Unable to read project ... Could not open workspace file at
+		// .../contents.xcworkspacedata"). The same mechanism put the line where a harness expected a value
+		// (`installed-sha=[reg pid=1486829 ...]`). A production process must not emit unsolicited
+		// diagnostics at pthread registration.
 		//
-		// It must also stay libc-free: this runs at pthread registration, which in a bootstrap process is
-		// early enough that a libc call (getenv) here faulted the rootless shellspawn with SIGSEGV at
-		// address 0 -- __simple_fprintf is a raw write(2) syscall and adds no dependency.
+		// The gate is a build definition and NOT getenv: MEASURED, a getenv() here (the first attempt at
+		// this fix) crashed the rootless boot -- SIGSEGV at address 0 with frames inside dyld, shellspawn
+		// never ready -- because sys_bsdthread_register runs at pthread registration, early enough in a
+		// bootstrap process that a libc call there is not safe. __simple_fprintf's raw write(2) is; but a
+		// production build must not write at all.
 		static unsigned g_reg_printed = 0;
 		unsigned n = __atomic_fetch_add(&g_reg_printed, 1, __ATOMIC_RELAXED);
 		if (n < 24) {
@@ -89,6 +90,7 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 				(unsigned)g_pth_regdata.mach_thread_self_offset);
 		}
 	}
+#endif
 
 	uintptr_t pthread_handle = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF);
 	uintptr_t dispatch_qaddr = pthread_handle + g_pth_regdata.tsd_offset + g_pth_regdata.dispatch_queue_offset;

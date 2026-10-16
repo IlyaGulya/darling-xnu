@@ -33,11 +33,13 @@ void native_exit(int ec)
 	// death into an exit STATUS is the thing to name, and this function is exactly the boundary between the guest's
 	// decision and the host's exit. The return address names the caller that decided it.
 	{
+#if DARLING_GUEST_STREAM_PROBES
 		static int emitted = 0;
 		if (emitted < 24) {
 			++emitted;
 			__simple_printf("[native-exit status=%d ra=%p]\n", ec, __builtin_return_address(0));
 		}
+#endif
 	}
 	if (_elfcalls)
 		_elfcalls->exit(ec);
@@ -70,11 +72,16 @@ void* __darling_thread_create(unsigned long stack_size, unsigned long pthobj_siz
 			uintptr_t arg4, uintptr_t arg5, uintptr_t arg6,
 			darling_thread_create_callbacks_t callbacks, void* dthread)
 {
-	// CREATOR IDENTITY (unconditional): every guest thread creation funnels through this trampoline, so a thread
-	// that dies in a trap stub must be traceable to a creator or to none. Prints the process (which equals the
-	// host pid in Darling) and the entry point, so a faulting thread can be matched to its creation site.
+	// CREATOR IDENTITY: every guest thread creation funnels through this trampoline, so a thread that dies in a
+	// trap stub must be traceable to a creator or to none. Prints the process (which equals the host pid in
+	// Darling) and the entry point, so a faulting thread can be matched to its creation site.
+	//
+	// GATED OFF IN A PRODUCTION BUILD (DARLING_GUEST_STREAM_PROBES): it was unconditional and wrote to the
+	// guest's OWN fd 1, so a guest command started with `> file` had this line written into that file.
+#if DARLING_GUEST_STREAM_PROBES
 	extern int getpid(void);
 	__simple_printf("[tc-tramp pid=%d entry=%p dthread=%p]\n", (int)getpid(), entry_point, dthread);
+#endif
 	return elfcalls()->darling_thread_create(stack_size, pthobj_size, entry_point,
 			arg3, arg4, arg5, arg6, callbacks, dthread);
 }

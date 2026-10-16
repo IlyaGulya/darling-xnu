@@ -24,7 +24,11 @@
  * adds an emulated syscall to the code it measures is not a neutral observer; the stack pointer is free,
  * distinct per thread, and stable for the duration of the call.
  *
- * rax uses LINUX numbering: write is 1. See scripts/guest-probe.h -- a wrong number here is silent. */
+ * rax uses LINUX numbering: write is 1. See scripts/guest-probe.h -- a wrong number here is silent.
+ *
+ * GATED OFF IN A PRODUCTION BUILD (DARLING_GUEST_STREAM_PROBES): unconditional, on the guest process's own
+ * fd 2, on every CANCELATION_POINT() -- which sys_open/sys_openat and the loader take. */
+#if DARLING_GUEST_STREAM_PROBES
 static void __pc_probe(const char *tag, int digit) {
 	char buf[64];
 	int n = 0;
@@ -45,6 +49,11 @@ static void __pc_probe(const char *tag, int digit) {
 #endif
 	darling_guest_ering_record(tag, (unsigned long long)(long long)digit, (unsigned long long)id, 0);
 }
+
+#else
+#define __pc_probe(tag, digit) ((void) 0)
+#endif
+
 
 long sys_pthread_canceled(int action)
 {
