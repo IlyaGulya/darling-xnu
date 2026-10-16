@@ -47,7 +47,7 @@ int _dserver_rpc_kqchan_mach_port_open_4libkqueue(uint32_t port_name, void* rece
 				static int reported = 0;
 				if (!reported) {
 					reported = 1;
-					__simple_fprintf(2, "[kqchan-plane] status=%d token=%llu fd=%d out=%d\n",
+					stream_tag(2, "[kqchan-plane] status=%d token=%llu fd=%d out=%d\n",
 						planeStatus, (unsigned long long)reply1, resolved,
 						*out_socket);
 				}
@@ -60,7 +60,7 @@ int _dserver_rpc_kqchan_mach_port_open_4libkqueue(uint32_t port_name, void* rece
 			}
 		}
 		if (planeStatus == 0) {
-			__simple_fprintf(2, "[kqchan-plane] descriptor-not-delivered after bounded retries; failing the call\n");
+			stream_tag(2, "[kqchan-plane] descriptor-not-delivered after bounded retries; failing the call\n");
 			return -LINUX_EIO;
 		}
 		if (planeStatus != -1) {

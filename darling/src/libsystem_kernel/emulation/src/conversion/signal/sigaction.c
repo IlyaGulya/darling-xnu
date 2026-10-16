@@ -25,7 +25,7 @@ void handler_linux_to_bsd(int linux_signum, struct linux_siginfo* info, void* ct
 			++emitted_fault;
 			// si_code matters as much as the address: SEGV_MAPERR (1) is an unmapped access and SEGV_ACCERR (2) is a
 			// protection violation, and the two point at different faults.
-			__simple_fprintf(2, "[fault sig=11 addr=%p sicode=%d]\n",
+			stream_tag(2, "[fault sig=11 addr=%p sicode=%d]\n",
 				(info != NULL) ? (const void*)info->si_addr : (const void*)0,
 				(info != NULL) ? (int)info->si_code : -1);
 		}

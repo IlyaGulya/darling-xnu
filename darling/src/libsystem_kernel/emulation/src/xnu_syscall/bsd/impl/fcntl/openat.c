@@ -126,7 +126,7 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
 			 * datagram fallback is expected) from a real server answer such as -2, -3 or -16 -- and those need
 			 * opposite fixes. One raw line, with the full status and both reply words, makes the path readable. */
 #if DARLING_GUEST_STREAM_PROBES
-			__simple_fprintf(2, "[console-path] plane-status=%d reply0=%d reply1=%d\n",
+			stream_tag(2, "[console-path] plane-status=%d reply0=%d reply1=%d\n",
 				(int)planeStatus, (int)(int32_t)(uint32_t)reply0, (int)(int32_t)(uint32_t)reply1);
 #endif
 			if (planeStatus != -1) {

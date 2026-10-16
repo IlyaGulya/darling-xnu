@@ -58,7 +58,7 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 		static int dyld_ulock_reported = 0;
 		if (dyld_ulock_reported < 16) {
 			++dyld_ulock_reported;
-			__simple_fprintf(2, "[ulock-dyld op=wake pid=%d tid=%d addr=%p wake=%llu]\n",
+			stream_tag(2, "[ulock-dyld op=wake pid=%d tid=%d addr=%p wake=%llu]\n",
 			                 (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid),
 			                 addr, (unsigned long long)wake_value);
 		}
@@ -79,7 +79,7 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 		static int ulk_rpc_reported = 0;
 		if (ulk_rpc_reported < 256) {
 			++ulk_rpc_reported;
-			__simple_fprintf(2, "[ulk rpc=wake tid=%d op=0x%x addr=%p wake=%llu]\n",
+			stream_tag(2, "[ulk rpc=wake tid=%d op=0x%x addr=%p wake=%llu]\n",
 			                 (int)LINUX_SYSCALL(__NR_gettid), (unsigned)operation, addr,
 			                 (unsigned long long)wake_value);
 		}
@@ -103,7 +103,7 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 		static int wake_fallback_reported = 0;
 		if (wake_fallback_reported < 8) {
 			++wake_fallback_reported;
-			__simple_fprintf(2, "[ulock-wake-fallback] pid=%d tid=%d ret=%d\n",
+			stream_tag(2, "[ulock-wake-fallback] pid=%d tid=%d ret=%d\n",
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), ret);
 		}
 		return ulock_wake_futex(operation, addr, wake_value);

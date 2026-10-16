@@ -838,7 +838,7 @@ kern_return_t _kernelrpc_mach_port_mod_refs_trap_impl(
 			long mq = LINUX_SYSCALL(__NR_rt_sigprocmask, 0, NULL, curmask, sizeof(curmask));
 			int segv_masked = (mq == 0)
 				? (int)((curmask[(11 - 1) >> 3] >> ((11 - 1) & 7)) & 1) : -1;
-			__simple_fprintf(2, "[segvdisp q=%ld handler=%p is_wrapper=%d is_bsd=%d is_sigexc=%d segv_masked=%d seq=%d]\n",
+			stream_tag(2, "[segvdisp q=%ld handler=%p is_wrapper=%d is_bsd=%d is_sigexc=%d segv_masked=%d seq=%d]\n",
 				q, disp,
 				(int)(disp == dw_sig_wrapper_addr),
 				(int)(disp == (const void*)&handler_linux_to_bsd),

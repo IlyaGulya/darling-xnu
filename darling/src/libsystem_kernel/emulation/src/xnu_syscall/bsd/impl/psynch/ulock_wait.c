@@ -77,7 +77,7 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
 		static int dyld_ulock_reported = 0;
 		if (dyld_ulock_reported < 16) {
 			++dyld_ulock_reported;
-			__simple_fprintf(2, "[ulock-dyld op=wait pid=%d tid=%d addr=%p value=%llu]\n",
+			stream_tag(2, "[ulock-dyld op=wait pid=%d tid=%d addr=%p value=%llu]\n",
 			                 (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid),
 			                 addr, (unsigned long long)value);
 		}
@@ -96,7 +96,7 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
 		static int fork_child_reported = 0;
 		if (!fork_child_reported) {
 			fork_child_reported = 1;
-			__simple_fprintf(2, "[ulock-forkchild] pid=%d tid=%d: fork child takes the host futex for ulock\n",
+			stream_tag(2, "[ulock-forkchild] pid=%d tid=%d: fork child takes the host futex for ulock\n",
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid));
 		}
 		return ulock_wait_futex(operation, addr, value, timeout);
@@ -109,7 +109,7 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
 		static int ulk_rpc_reported = 0;
 		if (ulk_rpc_reported < 256) {
 			++ulk_rpc_reported;
-			__simple_fprintf(2, "[ulk rpc=wait tid=%d op=0x%x addr=%p value=%llu timeout=%u]\n",
+			stream_tag(2, "[ulk rpc=wait tid=%d op=0x%x addr=%p value=%llu timeout=%u]\n",
 			                 (int)LINUX_SYSCALL(__NR_gettid), (unsigned)operation, addr,
 			                 (unsigned long long)value, (unsigned)timeout);
 		}

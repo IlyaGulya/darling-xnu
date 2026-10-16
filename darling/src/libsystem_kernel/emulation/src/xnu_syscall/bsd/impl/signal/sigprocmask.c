@@ -28,7 +28,7 @@ long sys_sigprocmask(int how, const sigset_t* set, sigset_t* oldset)
 		static int emitted = 0;
 		if (emitted < 40) {
 			++emitted;
-			__simple_fprintf(2, "[sigsegv-mask how=%d ra=%p]\n", how, __builtin_return_address(0));
+			stream_tag(2, "[sigsegv-mask how=%d ra=%p]\n", how, __builtin_return_address(0));
 		}
 	}
 

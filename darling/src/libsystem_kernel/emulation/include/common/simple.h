@@ -42,6 +42,21 @@ unsigned long long __simple_atoi16(const char* str, const char** endp);
 	#define hotpath_kdebug(...) do { if (0) __simple_kprintf(__VA_ARGS__); } while (0)
 #endif
 
+// THE [tag ...] STREAM INSTRUMENTS, GATED OFF IN A PRODUCTION BUILD (DARLING_GUEST_STREAM_PROBES) -- the same
+// compile-time switch the syscall-layer probes (101bf85), the workqueue markers (a3e4b36) and the loader's
+// tag family use. These sites call __simple_fprintf(2, ...), i.e. they write the guest process's OWN fd 2:
+// MEASURED 2026-10-16 (evidence/ios-ci-rung/round43) a guest child started with `2>file` got 1136 bytes of
+// [dring-adopt]/[sigexc-*] diagnostics that no one asked for, and the registered contract
+// darling/startup_stream_purity_guest fails on them. A stream that is DATA for another program (a compiler
+// reading a helper's output, an application reading a file it wrote) must not carry our instruments; the
+// same reasoning gives the hotpath kprintf gate above. Build with -DDARLING_GUEST_STREAM_PROBES=1 to
+// re-enable. The do{}while(0) keeps it a statement and still type-checks the arguments.
+#ifdef DARLING_GUEST_STREAM_PROBES
+	#define stream_tag(...) __simple_fprintf(__VA_ARGS__)
+#else
+	#define stream_tag(...) do { if (0) __simple_fprintf(__VA_ARGS__); } while (0)
+#endif
+
 // TODO: Remove this in favor of readline in readline.c?
 struct simple_readline_buf
 {

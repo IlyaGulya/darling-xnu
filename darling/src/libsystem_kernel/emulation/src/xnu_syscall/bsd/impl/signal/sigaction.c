@@ -89,7 +89,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 			// pid and tid are printed because the KEY question is whether the process that installs the SIGSEGV
 			// handler is the process that dies: if it is not, the fatal SIGSEGV meets a DEFAULT disposition and the
 			// silent, handler-less death is fully explained without any delivery failure.
-			__simple_fprintf(2, "[sigact pid=%d tid=%d bsd=%d linux=%d req=%p flags=0x%x ra=%p]\n",
+			stream_tag(2, "[sigact pid=%d tid=%d bsd=%d linux=%d req=%p flags=0x%x ra=%p]\n",
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), signum, linux_signum,
 				(nsa != NULL) ? (const void*)nsa->sa_sigaction : (const void*)-1,
 				(nsa != NULL) ? nsa->sa_flags : 0, __builtin_return_address(0));
@@ -265,7 +265,7 @@ static void handler_linux_to_bsd_wrapper(int linux_signum, struct linux_siginfo*
 			// Bit (11-1) of the LINUX mask, read byte-wise so the struct's field name is irrelevant.
 			int segv_masked = (mq == 0)
 				? (int)((((const unsigned char*)&cur)[(11 - 1) >> 3] >> ((11 - 1) & 7)) & 1) : -1;
-			__simple_fprintf(2, "[guest-handler linux_sig=%d segv_masked=%d]\n", linux_signum, segv_masked);
+			stream_tag(2, "[guest-handler linux_sig=%d segv_masked=%d]\n", linux_signum, segv_masked);
 		}
 	}
 	(void)__dserver_urgent_enter();

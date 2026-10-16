@@ -83,7 +83,7 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 		unsigned n = __atomic_fetch_add(&g_reg_printed, 1, __ATOMIC_RELAXED);
 		if (n < 24) {
 			extern int getpid(void);
-			__simple_fprintf(2, "[reg pid=%d tsd_offset=%u pthsize=%d dispatch=%u rtk=%u mts=%u]\n",
+			stream_tag(2, "[reg pid=%d tsd_offset=%u pthsize=%d dispatch=%u rtk=%u mts=%u]\n",
 				(int)getpid(), (unsigned)g_pth_regdata.tsd_offset, pthsize,
 				(unsigned)g_pth_regdata.dispatch_queue_offset,
 				(unsigned)g_pth_regdata.return_to_kernel_offset,

@@ -191,7 +191,7 @@ sigexc_report_map(unsigned long addr, const char* tag)
 					}
 				}
 				if (s && addr >= s && addr < t) {
-					__simple_fprintf(2, "[%s %s]\n", tag, p);
+					stream_tag(2, "[%s %s]\n", tag, p);
 					*e = save;
 					(void)LINUX_SYSCALL(__NR_close, fd);
 					return;
@@ -254,7 +254,7 @@ sigexc_scan_stack_for(unsigned long needle, unsigned long rsp)
 			int tagged = (((unsigned long long)window[i] >> 48) == 0x1000ULL);
 			if (exact || tagged) {
 				++hits;
-				__simple_fprintf(2,
+				stream_tag(2,
 					"[sigexc-badaddr-slot at=%p kind=%s value=%p next1=%p next2=%p rsp=%p]\n",
 					(void*)(a + i * 8), exact ? "exact" : "tagged",
 					(void*)(uintptr_t)window[i],
@@ -268,7 +268,7 @@ sigexc_scan_stack_for(unsigned long needle, unsigned long rsp)
 					unsigned long at[3];
 					at[0] = 0; at[1] = 0; at[2] = 0;
 					long g2 = sigexc_read_self(low, at, sizeof(at));
-					__simple_fprintf(2,
+					stream_tag(2,
 						"[sigexc-badaddr-deref at=%p low=%p read=%ld w0=%p w1=%p w2=%p]\n",
 						(void*)(a + i * 8), (void*)(uintptr_t)low, g2,
 						(void*)(uintptr_t)at[0], (void*)(uintptr_t)at[1], (void*)(uintptr_t)at[2]);
@@ -283,7 +283,7 @@ sigexc_scan_stack_for(unsigned long needle, unsigned long rsp)
 		}
 	}
 	if (!hits) {
-		__simple_fprintf(2, "[sigexc-badaddr-slot none-in-window rsp=%p lo=%p hi=%p]\n",
+		stream_tag(2, "[sigexc-badaddr-slot none-in-window rsp=%p lo=%p hi=%p]\n",
 			(void*)(uintptr_t)rsp, (void*)(uintptr_t)lo, (void*)(uintptr_t)hi);
 	}
 }
@@ -322,7 +322,7 @@ sigexc_report_delivery(int linux_signum, struct linux_siginfo* info, struct linu
 		uss = (unsigned long)ctxt->uc_stack.ss_size;
 		ufl = ctxt->uc_stack.ss_flags;
 	}
-	__simple_fprintf(2,
+	stream_tag(2,
 		"[sigexc-deliver-stk sig=%d code=%d addr=%p tid=%d rip=%p rsp=%p live_ret=%ld live_ss_sp=%p live_ss_size=%lu live_ss_flags=%d uc_ss_sp=%p uc_ss_size=%lu uc_ss_flags=%d]\n",
 		linux_signum, info ? (int)info->si_code : -1,
 		info ? (void*)(uintptr_t)info->si_addr : (void*)0,
@@ -337,7 +337,7 @@ sigexc_report_delivery(int linux_signum, struct linux_siginfo* info, struct linu
 	 * event concretely instead of by inference. */
 	if (ctxt != NULL) {
 #if defined(__x86_64__)
-		__simple_fprintf(2,
+		stream_tag(2,
 			"[sigexc-fatal-regs sig=%d tid=%d rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p]\n",
 			linux_signum, (int)LINUX_SYSCALL(__NR_gettid),
 			(void*)(uintptr_t)ctxt->uc_mcontext.gregs.rax,
@@ -367,9 +367,9 @@ sigexc_report_delivery(int linux_signum, struct linux_siginfo* info, struct linu
 			long got = sigexc_read_self(rsp, frame_words, sizeof(frame_words));
 			if (got > 0) {
 				unsigned long n = (unsigned long)got / 8;
-				__simple_fprintf(2, "[sigexc-fatal-stk rsp=%p n=%lu]\n", (void*)(uintptr_t)rsp, n);
+				stream_tag(2, "[sigexc-fatal-stk rsp=%p n=%lu]\n", (void*)(uintptr_t)rsp, n);
 				for (unsigned long i = 0; i < n; ++i) {
-					__simple_fprintf(2, "[sigexc-fatal-stk w%lu=%p]\n", i,
+					stream_tag(2, "[sigexc-fatal-stk w%lu=%p]\n", i,
 						(void*)(uintptr_t)frame_words[i]);
 				}
 				for (unsigned long i = 0; i < n && i < 8; ++i) {
@@ -393,26 +393,26 @@ sigexc_report_delivery(int linux_signum, struct linux_siginfo* info, struct linu
 				two[1] = 0;
 				long got = sigexc_read_self(bp, two, 16);
 				if (got < 16) {
-					__simple_fprintf(2, "[sigexc-rbp-walk i=%d bp=%p STOP read=%ld]\n",
+					stream_tag(2, "[sigexc-rbp-walk i=%d bp=%p STOP read=%ld]\n",
 						i, (void*)(uintptr_t)bp, got);
 					break;
 				}
-				__simple_fprintf(2, "[sigexc-rbp-walk i=%d bp=%p saved_bp=%p ret=%p]\n",
+				stream_tag(2, "[sigexc-rbp-walk i=%d bp=%p saved_bp=%p ret=%p]\n",
 					i, (void*)(uintptr_t)bp, (void*)(uintptr_t)two[0], (void*)(uintptr_t)two[1]);
 				if (two[1] >= 0x1000UL && two[1] < 0x800000000000UL) {
 					sigexc_report_map(two[1], "sigexc-walk-map");
 				}
 				if (two[0] == 0) {
-					__simple_fprintf(2, "[sigexc-rbp-walk END i=%d]\n", i);
+					stream_tag(2, "[sigexc-rbp-walk END i=%d]\n", i);
 					break;
 				}
 				if (((unsigned long long)two[0] >> 48) == 0x1000ULL) {
-					__simple_fprintf(2, "[sigexc-rbp-walk TAGGED-LINK i=%d next=%p]\n",
+					stream_tag(2, "[sigexc-rbp-walk TAGGED-LINK i=%d next=%p]\n",
 						i, (void*)(uintptr_t)two[0]);
 					break;
 				}
 				if (two[0] <= bp || two[0] - bp > 0x100000UL) {
-					__simple_fprintf(2, "[sigexc-rbp-walk UNREASONABLE-LINK i=%d from=%p to=%p]\n",
+					stream_tag(2, "[sigexc-rbp-walk UNREASONABLE-LINK i=%d from=%p to=%p]\n",
 						i, (void*)(uintptr_t)bp, (void*)(uintptr_t)two[0]);
 					break;
 				}
@@ -439,7 +439,7 @@ void sigexc_setup(void)
 			// library's mapping range in /proc/PID/maps for the process that is being asked about -- which is
 			// how the emitter is attributed without relying on the guest's pid, the trap that has already
 			// misled this hunt twice.
-			__simple_fprintf(2, "[sigexc-setup pid=%d tid=%d seq=%d libpage=%p]\n",
+			stream_tag(2, "[sigexc-setup pid=%d tid=%d seq=%d libpage=%p]\n",
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), emitted_setup,
 				(const void*)((unsigned long)&emitted_setup & ~0xfffUL));
 		}
@@ -587,7 +587,7 @@ void darling_sigexc_self(void)
 		struct bsd_stack cur;
 		cur.ss_sp = NULL; cur.ss_size = 0; cur.ss_flags = -1;
 		long rb_ret = sys_sigaltstack(NULL, &cur);
-		__simple_fprintf(2,
+		stream_tag(2,
 			"[sigexc-pstack tid=%d ss_sp=%p ss_size=%lu rb_ret=%ld rb_sp=%p rb_size=%lu rb_flags=%d]\n",
 			(int)LINUX_SYSCALL(__NR_gettid), newstack.ss_sp, (unsigned long)newstack.ss_size,
 			rb_ret, cur.ss_sp, (unsigned long)cur.ss_size, cur.ss_flags);
@@ -621,7 +621,7 @@ long sigexc_set_restart(int linux_signum, bool restart)
 			// library, so it lies inside that library's mapping in WHATEVER process ran it. Comparing it with
 			// the mapping base an outside /proc sample reports says whether the install and the sample are the
 			// same process -- the question the SigCgt contradiction turns on.
-			__simple_fprintf(2, "[setrestart sig=%d ret=%ld host_tid=%d libpage=%p]\n", linux_signum, install_ret,
+			stream_tag(2, "[setrestart sig=%d ret=%ld host_tid=%d libpage=%p]\n", linux_signum, install_ret,
 				(int)LINUX_SYSCALL(__NR_gettid),
 				(const void*)((unsigned long)&emitted_install & ~0xfffUL));
 		}
@@ -686,7 +686,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 			reported_fatal[linux_signum] = 1;
 			sigexc_report_map((unsigned long)(uintptr_t)info->si_addr, "sigexc-fault-map");
 			sigexc_report_delivery(linux_signum, info, ctxt);
-			__simple_fprintf(2, "[sigexc-fatal sig=%d code=%d addr=%p pid=%d tid=%d]\n",
+			stream_tag(2, "[sigexc-fatal sig=%d code=%d addr=%p pid=%d tid=%d]\n",
 				linux_signum, info ? (int)info->si_code : -1,
 				info ? (void*)(uintptr_t)info->si_addr : (void*)0,
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid));
@@ -748,7 +748,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 			static int reportedPublishedNotCompleted = 0;
 			if (!reportedPublishedNotCompleted) {
 				reportedPublishedNotCompleted = 1;
-				__simple_fprintf(2, "[sigprocess-urgent-uncompleted] no-datagram-retry\n");
+				stream_tag(2, "[sigprocess-urgent-uncompleted] no-datagram-retry\n");
 			}
 			ret = 0;
 		} else if (ret != -1) {
@@ -800,7 +800,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 				static int emitted_deliver = 0;
 				if (emitted_deliver < 24) {
 					++emitted_deliver;
-					__simple_fprintf(2, "[sigexc-deliver linux_sig=%d si_code=%d]\n", linux_signum, (int)info->si_code);
+					stream_tag(2, "[sigexc-deliver linux_sig=%d si_code=%d]\n", linux_signum, (int)info->si_code);
 				}
 			}
 			handler_linux_to_bsd(linux_signum, info, ctxt);
@@ -815,7 +815,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 			else
 			{
 				kern_printf("sigexc: emulating default signal effects\n");
-				__simple_fprintf(2, "[sigexc-default sig=%d tid=%d]\n", linux_signum, (int)LINUX_SYSCALL(__NR_gettid));
+				stream_tag(2, "[sigexc-default sig=%d tid=%d]\n", linux_signum, (int)LINUX_SYSCALL(__NR_gettid));
 				// Set handler to SIG_DFL
 				struct linux_sigaction sa;
 				sa.sa_sigaction = (linux_sig_handler*) NULL; // SIG_DFL
@@ -1087,7 +1087,7 @@ void sigexc_thread_setup(void)
 			struct bsd_stack cur;
 			cur.ss_sp = NULL; cur.ss_size = 0; cur.ss_flags = -1;
 			long rb_ret = sys_sigaltstack(NULL, &cur);
-			__simple_fprintf(2,
+			stream_tag(2,
 				"[sigexc-tstack seq=%d tid=%d mmap=%p size=%lu prot_ret=%ld set_ret=%ld ss_sp=%p rb_ret=%ld rb_sp=%p rb_size=%lu rb_flags=%d]\n",
 				emitted_tstack, (int)LINUX_SYSCALL(__NR_gettid), mm,
 				(unsigned long)(newstack.ss_size + 4096), prot_ret, set_ret,
@@ -1101,7 +1101,7 @@ void sigexc_thread_setup(void)
 		static int emitted_tstack_fail = 0;
 		if (emitted_tstack_fail < 8) {
 			++emitted_tstack_fail;
-			__simple_fprintf(2, "[sigexc-tstack-FAIL tid=%d set_ret=%ld ss_sp=%p]\n",
+			stream_tag(2, "[sigexc-tstack-FAIL tid=%d set_ret=%ld ss_sp=%p]\n",
 				(int)LINUX_SYSCALL(__NR_gettid), set_ret, newstack.ss_sp);
 		}
 	}

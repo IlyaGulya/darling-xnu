@@ -45,7 +45,7 @@ long sys_pthread_kill(int thread_port, int sig)
 		static int emitted = 0;
 		if (emitted < 16) {
 			++emitted;
-			__simple_fprintf(2, "[pthread-kill pid=%d tid=%d port=%d bsd_sig=%d linux_sig=%d plane=%d ret=%d]\n",
+			stream_tag(2, "[pthread-kill pid=%d tid=%d port=%d bsd_sig=%d linux_sig=%d plane=%d ret=%d]\n",
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), thread_port, sig,
 				signum_bsd_to_linux(sig), planeStatus, ret);
 		}

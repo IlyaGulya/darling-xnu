@@ -251,7 +251,7 @@ static void gr_ople_emit(int point, uint32_t callnum, uint32_t seq, const char* 
 		if (value > 0 && __atomic_exchange_n(&announced, 1, __ATOMIC_ACQ_REL) == 0) {
 			// An enabled run must SAY SO, even before its first in-scope operation: a silent ledger is
 			// indistinguishable from one whose gate never armed.
-			__simple_fprintf(2, "[ople armed limit=%u source=loader-envp pid=%d tid=%d]\n",
+			stream_tag(2, "[ople armed limit=%u source=loader-envp pid=%d tid=%d]\n",
 			                 (unsigned)value, (int)LINUX_SYSCALL(__NR_getpid),
 			                 (int)LINUX_SYSCALL(__NR_gettid));
 		}
@@ -464,7 +464,7 @@ static int __dserver_ring_env_cache_ready = 0;
 		++__ps_n; \
 		uintptr_t __sp = 0; \
 		__PLANE_STEP_SP(__sp); \
-		__simple_fprintf(2, "[plane-step n=%d step=" step " op=%u tid=%d sp=%p]\n", \
+		stream_tag(2, "[plane-step n=%d step=" step " op=%u tid=%d sp=%p]\n", \
 			__ps_n, (unsigned)(opv), __diag_ring_tid(), (void*)__sp); \
 	} \
 } while (0)
@@ -761,7 +761,7 @@ static inline unsigned long gr_rdtsc(void) {
 }
 static void gr_phase_maybe_dump(void) {
 	if (gr_ph_n < GR_PHASE_DUMP_AT) return;
-	__simple_fprintf(2, "[gr-phase] n=%lu mean cycles: submit=%lu roundtrip=%lu observe=%lu total=%lu\n",
+	stream_tag(2, "[gr-phase] n=%lu mean cycles: submit=%lu roundtrip=%lu observe=%lu total=%lu\n",
 		gr_ph_n, gr_ph_submit / gr_ph_n, gr_ph_round / gr_ph_n, gr_ph_observe / gr_ph_n, gr_ph_total / gr_ph_n);
 	gr_ph_submit = gr_ph_round = gr_ph_observe = gr_ph_total = 0; gr_ph_n = 0;
 }
@@ -1019,7 +1019,7 @@ uint64_t __dserver_fd_courier_send(int fd, uint32_t kind) {
 	if (mutation == NULL) {
 		if (!gr_fd_courier_send_envelope(gr_fd_courier_socket, token, kind, gr_fd_courier_generation, fd)) {
 			++gr_fd_courier_send_failures;
-			__simple_fprintf(2, "[fd-courier] send failed pid=%d sock=%d send_errno=%ld probe=%ld\n",
+			stream_tag(2, "[fd-courier] send failed pid=%d sock=%d send_errno=%ld probe=%ld\n",
 				(int)LINUX_SYSCALL(__NR_getpid), gr_fd_courier_socket,
 				gr_fd_courier_last_send_errno,
 				(long)LINUX_SYSCALL(__NR_fcntl, gr_fd_courier_socket, 3, 0));
@@ -1254,11 +1254,11 @@ int __dserver_fd_courier_receive(uint64_t token) {
 		}
 	}
 	if (gr_fd_courier_receive_misses <= 4) {
-		__simple_fprintf(2, "[fd-courier-recv] MISS pid=%d token=%llu stored=%llu dropped=%llu mySocket=%d\n",
+		stream_tag(2, "[fd-courier-recv] MISS pid=%d token=%llu stored=%llu dropped=%llu mySocket=%d\n",
 			(int)LINUX_SYSCALL(__NR_getpid), (unsigned long long)token,
 			(unsigned long long)gr_fd_courier_received, (unsigned long long)gr_fd_courier_receive_dropped,
 			sock);
-		__simple_fprintf(2, "[fd-courier-recv] MISS-detail pid=%d token=%llu stored=%llu dropped=%llu\n",
+		stream_tag(2, "[fd-courier-recv] MISS-detail pid=%d token=%llu stored=%llu dropped=%llu\n",
 			(int)LINUX_SYSCALL(__NR_getpid), (unsigned long long)token,
 			(unsigned long long)gr_fd_courier_received, (unsigned long long)gr_fd_courier_receive_dropped);
 	}
@@ -1508,7 +1508,7 @@ static void gr_release_lane(gr_lane_t* L) {
 		static int rel_emitted = 0;
 		if (rel_emitted < 10) {
 			++rel_emitted;
-			__simple_fprintf(2, "[dring-lane-release] pid=%d tid=%d slot=%u borrowed=%u ret=%p\n",
+			stream_tag(2, "[dring-lane-release] pid=%d tid=%d slot=%u borrowed=%u ret=%p\n",
 			                 (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid),
 			                 (unsigned)L->slot_index, (unsigned)L->borrowed,
 			                 __builtin_return_address(0));
@@ -1578,7 +1578,7 @@ static void gr_attach_trace(const char* phase, int tid, long rc, uint32_t reject
 	}
 	++n;
 	struct gr_proc_lane_rec* rec = gr_proc_find_active(tid);
-	__simple_fprintf(2, "[dring-attach] %s pid=%d tid=%d image=%d adopted_view=%d registry_found=%d "
+	stream_tag(2, "[dring-attach] %s pid=%d tid=%d image=%d adopted_view=%d registry_found=%d "
 	                 "registry_state=%u registry_gen=%u rc=%ld reject=%u\n",
 	                 phase, (int)LINUX_SYSCALL(__NR_getpid), tid, (int)GR_IMAGE_ID,
 	                 gr_find_lane(tid) ? 1 : 0, rec ? 1 : 0,
@@ -1641,7 +1641,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 		static int probe = 0;
 		if (probe < 3) {
 			++probe;
-			__simple_fprintf(2, "[dring-attach] slots pid=%d tid=%d b0_active=%u b0_owner=%d b0_borrowed=%u "
+			stream_tag(2, "[dring-attach] slots pid=%d tid=%d b0_active=%u b0_owner=%d b0_borrowed=%u "
 			                 "pages=%p\n",
 			                 (int)LINUX_SYSCALL(__NR_getpid), tid,
 			                 (unsigned)__atomic_load_n(&g_borrowed[0].active, __ATOMIC_ACQUIRE),
@@ -1683,7 +1683,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 			 * note then said ATTACH_FAILED, which reads like a transient failure rather than an exhausted
 			 * catalog. The stage's rule is that a failure path must say which precondition it hit; this one
 			 * now says how many pages and lanes the catalog had, and whether growing it was even attempted. */
-			__simple_fprintf(2, "[dring] lane catalog exhausted pages=%u lanes/page=%u tid=%d claim-null=1\n",
+			stream_tag(2, "[dring] lane catalog exhausted pages=%u lanes/page=%u tid=%d claim-null=1\n",
 				(unsigned)(gr_catalog_pages_used()), (unsigned)GR_LANE_PAGE_SIZE, tid);
 		}
 		return 0;
@@ -1700,9 +1700,9 @@ static gr_lane_t* gr_attach_lane(int tid) {
 	// gr_memfd_private() creates "dring" (MFD_CLOEXEC) AND keeps it out of the stdio range this file's own
 	// diagnostics write to -- see the block comment above it for the measured fault that made that a rule.
 	long memfd = gr_memfd_private();
-	if (memfd < 0) { __simple_fprintf(2, "[dring-attach-fail] memfd tid=%d rc=%ld\n", tid, memfd); gr_proc_abandon(rec); __atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE); return 0; }
+	if (memfd < 0) { stream_tag(2, "[dring-attach-fail] memfd tid=%d rc=%ld\n", tid, memfd); gr_proc_abandon(rec); __atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE); return 0; }
 	if (LINUX_SYSCALL(__NR_ftruncate, memfd, total) < 0) {
-		__simple_fprintf(2, "[dring-attach-fail] ftruncate tid=%d bytes=%llu\n", tid, (unsigned long long)total);
+		stream_tag(2, "[dring-attach-fail] ftruncate tid=%d bytes=%llu\n", tid, (unsigned long long)total);
 		LINUX_SYSCALL1(__NR_close, memfd);
 		__atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE); return 0;
 	}
@@ -1764,7 +1764,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 		int diag = gr_plane_attach_diag();
 		if (page == NULL) {
 			++gr_attach_no_page;
-			if (diag) { __simple_fprintf(2, "[dring-plane-attach] no-page tid=%d\n", (int)tid); }
+			if (diag) { stream_tag(2, "[dring-plane-attach] no-page tid=%d\n", (int)tid); }
 		} else {
 			// WAIT for transport readiness, bounded. MEASURED: without this the earliest attaches (the
 			// loader's seed) fall back to the datagram because the server has not mapped the region yet,
@@ -1783,11 +1783,11 @@ static gr_lane_t* gr_attach_lane(int tid) {
 			if (__atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0) {
 				++gr_attach_ready_fail;
 				__atomic_add_fetch(&page->attach_route_not_ready, 1u, __ATOMIC_RELAXED);
-				if (diag) { __simple_fprintf(2, "[dring-plane-attach] not-ready tid=%d\n", (int)tid); }
+				if (diag) { stream_tag(2, "[dring-plane-attach] not-ready tid=%d\n", (int)tid); }
 			} else {
 			uint64_t token = __dserver_fd_courier_send((int)memfd, DSERVER_FD_COURIER_KIND_LANE_BACKING);
 			if (token == 0) {
-				if (diag) { __simple_fprintf(2, "[dring-plane-attach] courier-refused tid=%d\n", (int)tid); }
+				if (diag) { stream_tag(2, "[dring-plane-attach] courier-refused tid=%d\n", (int)tid); }
 			} else {
 				// perf#30: ONE outstanding request per page is the model, so the slot is CLAIMED with a CAS
 				// rather than published over. MEASURED hazard: several threads of one image publishing here
@@ -1808,7 +1808,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 				}
 				if (!slot) {
 					__atomic_add_fetch(&page->attach_route_no_slot, 1u, __ATOMIC_RELAXED);
-					if (diag) { __simple_fprintf(2, "[dring-plane-attach] no-slot tid=%d\n", (int)tid); }
+					if (diag) { stream_tag(2, "[dring-plane-attach] no-slot tid=%d\n", (int)tid); }
 				} else {
 				/* A PUBLISH THAT WAS NEVER CLAIMED MAY BE PUBLISHED AGAIN (dar-4cp9). MEASURED: the failing attach of
 				 * a run is the [dring-plane-attach] unanswered case with waited_ms=1, i.e. the server never took
@@ -1889,7 +1889,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 		static int __release_held = 0;
 		if (!__release_held) {
 			__release_held = 1;
-			__simple_fprintf(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
+			stream_tag(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
 				(unsigned)__atomic_load_n(&(page)->request_op, __ATOMIC_ACQUIRE),
 				(unsigned)__atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE),
 				(unsigned)__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE),
@@ -1919,13 +1919,13 @@ static gr_lane_t* gr_attach_lane(int tid) {
 						reject = 0;
 						wake_fd = -1;
 						if (diag) {
-							__simple_fprintf(2, "[dring-plane-attach] refused tid=%d rc=%d\n", (int)tid, rc);
+							stream_tag(2, "[dring-plane-attach] refused tid=%d rc=%d\n", (int)tid, rc);
 						}
 					} else {
 						plane_route = 1;
 						__atomic_add_fetch(&page->attach_route_ok, 1u, __ATOMIC_RELAXED);
 						if (diag) {
-							__simple_fprintf(2, "[dring-plane-attach] ok tid=%d rc=%d reject=%u wake=%d\n",
+							stream_tag(2, "[dring-plane-attach] ok tid=%d rc=%d reject=%u wake=%d\n",
 								(int)tid, rc, (unsigned)reject, wake_fd);
 						}
 					}
@@ -1935,19 +1935,19 @@ static gr_lane_t* gr_attach_lane(int tid) {
 					__atomic_add_fetch(&page->attach_route_claimed_no_lane, 1u, __ATOMIC_RELAXED);
 					claimed_no_lane = 1;
 					if (diag) {
-						__simple_fprintf(2, "[dring-plane-attach] claimed-no-lane tid=%d seq=%u state=%u\n",
+						stream_tag(2, "[dring-plane-attach] claimed-no-lane tid=%d seq=%u state=%u\n",
 							(int)tid, (unsigned)mine,
 							(unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE));
 					}
 				} else {
 					// never claimed: safe to publish again, bounded
 					if (attach_publish_attempts < 3) {
-						__simple_fprintf(2, "[dring-plane-attach] republish tid=%d attempt=%d\n",
+						stream_tag(2, "[dring-plane-attach] republish tid=%d attempt=%d\n",
 							(int)tid, attach_publish_attempts);
 						goto plane_attach_retry;
 					}
 					if (diag) {
-						__simple_fprintf(2, "[dring-plane-attach] unanswered tid=%d seq=%u state=%u waited_ms=%u\n",
+						stream_tag(2, "[dring-plane-attach] unanswered tid=%d seq=%u state=%u waited_ms=%u\n",
 							(int)tid, (unsigned)mine,
 							(unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE),
 							(unsigned)waited_ms);
@@ -1997,7 +1997,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 			{
 				struct dserver_process_control* pgT =
 					(struct dserver_process_control*)__dserver_process_control_page();
-				__simple_fprintf(2, "[dring-plane-attach] claimed-lane-timeout tid=%d local=%d state=%d dir=%d"
+				stream_tag(2, "[dring-plane-attach] claimed-lane-timeout tid=%d local=%d state=%d dir=%d"
 					" replyseq=%u replstate=%u\n",
 					(int)tid, local ? 1 : 0, local ? (int)local->state : -1,
 					(int)(gr_proc_find_active(tid) != 0),
@@ -2030,7 +2030,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 		 * reader at thread creation instead of at the transport that no longer exists.
 		 * The plane is now the ONLY route for an attach: no reply means no lane for this attempt, reported
 		 * by name and handled by the caller (which retries the lookup later), never a process death. */
-		__simple_fprintf(2, "[dring-attach-fail] plane-unanswered-no-uds tid=%d\n", tid);
+		stream_tag(2, "[dring-attach-fail] plane-unanswered-no-uds tid=%d\n", tid);
 		LINUX_SYSCALL(__NR_munmap, map, total);
 		LINUX_SYSCALL1(__NR_close, memfd);
 		__atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE);
@@ -2052,7 +2052,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 	 * already decides success by rc < 0 (a refusal) and by reject, so 'rc != 0 means failure' now applies only
 	 * to the route it was written for -- which no longer exists. */
 	if ((!plane_route && rc != 0) || reject != dserver_ring_ok) {
-		__simple_fprintf(2, "[dring-attach-fail] reject tid=%d rc=%d reject=%u plane=%d\n", tid, rc, (unsigned)reject, plane_route);
+		stream_tag(2, "[dring-attach-fail] reject tid=%d rc=%d reject=%u plane=%d\n", tid, rc, (unsigned)reject, plane_route);
 		LINUX_SYSCALL(__NR_munmap, map, total);
 		if (wake_fd >= 0) LINUX_SYSCALL1(__NR_close, wake_fd);
 		__atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE); // release the claimed slot on reject
@@ -2064,13 +2064,13 @@ static gr_lane_t* gr_attach_lane(int tid) {
 		static int logged = 0;
 		if (logged < 8) {
 			++logged;
-			__simple_fprintf(2, "[dring-attach] no-wake-fd pid=%d tid=%d rc=%d reject=%u owned=%d\n",
+			stream_tag(2, "[dring-attach] no-wake-fd pid=%d tid=%d rc=%d reject=%u owned=%d\n",
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), rc, reject,
 				__dserver_ring_doorbell(-1));
 		}
 	}
 	if (wake_fd < 0 && __dserver_ring_doorbell(-1) < 0) {
-		__simple_fprintf(2, "[dring-attach-fail] no-doorbell tid=%d rc=%d reject=%u\n", tid, rc, (unsigned)reject);
+		stream_tag(2, "[dring-attach-fail] no-doorbell tid=%d rc=%d reject=%u\n", tid, rc, (unsigned)reject);
 		LINUX_SYSCALL(__NR_munmap, map, total);
 		__atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE);
 		return 0;
@@ -2083,7 +2083,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 	// release path): the doorbell outlives every lane because the transport outlives every lane.
 	int doorbell_fd = __dserver_ring_doorbell(wake_fd); // consumes wake_fd: adopts it, or closes a dup
 	if (doorbell_fd < 0) {
-		__simple_fprintf(2, "[dring-attach-fail] doorbell-adopt tid=%d wake=%d\n", tid, wake_fd);
+		stream_tag(2, "[dring-attach-fail] doorbell-adopt tid=%d wake=%d\n", tid, wake_fd);
 		LINUX_SYSCALL(__NR_munmap, map, total);
 		__atomic_store_n(&L->active, 0u, __ATOMIC_RELEASE);
 		return 0;
@@ -2097,9 +2097,9 @@ static gr_lane_t* gr_attach_lane(int tid) {
 		if (!doorbell_logged) {
 			doorbell_logged = 1;
 		#ifdef VARIANT_DYLD
-			__simple_fprintf(2, "[dring-doorbell] pid=%d tid=%d image=dyld fd=%d\n", (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), doorbell_fd);
+			stream_tag(2, "[dring-doorbell] pid=%d tid=%d image=dyld fd=%d\n", (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), doorbell_fd);
 		#else
-			__simple_fprintf(2, "[dring-doorbell] pid=%d tid=%d image=kernel fd=%d\n", (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), doorbell_fd);
+			stream_tag(2, "[dring-doorbell] pid=%d tid=%d image=kernel fd=%d\n", (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), doorbell_fd);
 		#endif
 		}
 	}
@@ -2245,7 +2245,7 @@ static void gr_urs_note(uint32_t callnum, const char* name, int reason, gr_lane_
 #ifdef VARIANT_DYLD
 	image = image_dyld;
 #endif
-	__simple_fprintf(2, "[dring-uds-reason] pid=%d tid=%d image=%s callnum=%u name=%s reason=%s "
+	stream_tag(2, "[dring-uds-reason] pid=%d tid=%d image=%s callnum=%u name=%s reason=%s "
 	                 "lane_slot=%u lane_gen=%u lane_state=%d lane_active=%u\n",
 	                 (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), image,
 	                 callnum, name ? name : "?", gr_urs_name(reason),
@@ -2266,7 +2266,7 @@ static gr_lane_t* gr_adopt_process_lane(int tid) {
 		static int reported = 0;
 		if (!reported) {
 			reported = 1;
-			__simple_fprintf(2, "[dring-adopt] pid=%d tid=%d registry=%p slots=%d found=%d "
+			stream_tag(2, "[dring-adopt] pid=%d tid=%d registry=%p slots=%d found=%d "
 			                 "gate=%d doorbell=%d regelfc=%p slotelfc=%d\n",
 			                 (int)LINUX_SYSCALL(__NR_getpid), tid, (void*)g_proc_lanes, g_proc_lane_slots,
 			                 r ? 1 : 0, g_proc_probe_allowed, __dserver_ring_doorbell(-1),
@@ -2287,7 +2287,7 @@ static gr_lane_t* gr_adopt_process_lane(int tid) {
 			static int reported_srv = 0;
 			if (!reported_srv) {
 				reported_srv = 1;
-				__simple_fprintf(2, "[dring-adopt] liveness pid=%d tid=%d map=%p server_state=%u gen=%u "
+				stream_tag(2, "[dring-adopt] liveness pid=%d tid=%d map=%p server_state=%u gen=%u "
 			                 "creator_image=0x%x mode=%u\n",
 				                 (int)LINUX_SYSCALL(__NR_getpid), tid, probe_map, srv_state,
 				                 (unsigned)__atomic_load_n(&r->generation, __ATOMIC_RELAXED),
@@ -2318,7 +2318,7 @@ static gr_lane_t* gr_adopt_process_lane(int tid) {
 		static int reported2 = 0;
 		if (!reported2) {
 			reported2 = 1;
-			__simple_fprintf(2, "[dring-adopt] pre-claim pid=%d pages=%p (a claim may mmap: an EMULATED syscall)\n",
+			stream_tag(2, "[dring-adopt] pre-claim pid=%d pages=%p (a claim may mmap: an EMULATED syscall)\n",
 			                 (int)LINUX_SYSCALL(__NR_getpid), (void*)g_lane_pages);
 		}
 	}
@@ -2341,7 +2341,7 @@ static gr_lane_t* gr_adopt_process_lane(int tid) {
 		static int reported3 = 0;
 		if (!reported3) {
 			reported3 = 1;
-			__simple_fprintf(2, "[dring-adopt] post-claim pid=%d ok\n", (int)LINUX_SYSCALL(__NR_getpid));
+			stream_tag(2, "[dring-adopt] post-claim pid=%d ok\n", (int)LINUX_SYSCALL(__NR_getpid));
 		}
 	}
 	L->map = map;
@@ -2397,7 +2397,7 @@ static gr_lane_t* gr_lane_for_this_thread_named(uint32_t callnum, const char* na
 				// gr_attach_lane(), which sent a SECOND ring_attach for the SAME tid. That is the
 				// Case-A defect: after a successful adoption for tid T this thread must not enter attach
 				// again -- the safe action is the datagram path for this call.
-				__simple_fprintf(2, "[dring-lane-miss] retired-borrowed tid=%d state=%d borrowed=%d owner=%d\n",
+				stream_tag(2, "[dring-lane-miss] retired-borrowed tid=%d state=%d borrowed=%d owner=%d\n",
 					tid, (int)L->state, (int)L->borrowed, (int)L->owner_tid);
 				gr_urs_note(callnum, name, GR_URS_LANE_NOT_ACTIVE, 0);
 				return 0;
@@ -2410,7 +2410,7 @@ static gr_lane_t* gr_lane_for_this_thread_named(uint32_t callnum, const char* na
 			if (adopted_after_retire) {
 				return adopted_after_retire;
 			}
-			__simple_fprintf(2, "[dring-lane-miss] retired-unadoptable tid=%d state=%d borrowed=%d owner=%d\n",
+			stream_tag(2, "[dring-lane-miss] retired-unadoptable tid=%d state=%d borrowed=%d owner=%d\n",
 				tid, (int)L->state, (int)L->borrowed, (int)L->owner_tid);
 			gr_urs_note(callnum, name, GR_URS_IMAGE_LOCAL_STATE, 0);
 			return 0;
@@ -2421,7 +2421,7 @@ static gr_lane_t* gr_lane_for_this_thread_named(uint32_t callnum, const char* na
 			 * gr_find_lane() DID find a lane -- so either the lane was released in between, or the two lookups
 			 * disagree. Print what the outer lookup holds and what the reason helper recomputes, so the two are
 			 * compared instead of inferred. */
-			__simple_fprintf(2, "[dring-lane-miss] state-not-1 tid=%d state=%d borrowed=%d owner=%d inner-find=%d\n",
+			stream_tag(2, "[dring-lane-miss] state-not-1 tid=%d state=%d borrowed=%d owner=%d inner-find=%d\n",
 				tid, (int)L->state, (int)L->borrowed, (int)L->owner_tid,
 				(int)(gr_find_lane(tid) != 0));
 			/* A SLOT THAT EXISTS BUT IS NOT USABLE IS A HOLE, NOT AN ANSWER (dar-4cp9). MEASURED: the residual hangs
@@ -2436,7 +2436,7 @@ static gr_lane_t* gr_lane_for_this_thread_named(uint32_t callnum, const char* na
 					recovered = gr_attach_lane(tid);
 				}
 				if (recovered && recovered->state == 1) {
-					__simple_fprintf(2, "[dring-lane-recovered] tid=%d was_state=%d\n", tid, (int)L->state);
+					stream_tag(2, "[dring-lane-recovered] tid=%d was_state=%d\n", tid, (int)L->state);
 					return recovered;
 				}
 			}
@@ -2581,7 +2581,7 @@ void __dserver_ring_lane_stats_dump(void) {
 			if (__atomic_load_n(&page->lanes[i].active, __ATOMIC_RELAXED) == 1) ++held;
 		}
 	}
-	__simple_fprintf(2, "[dring-lane-stats] pid=%d acquired=%llu released=%llu exhausted=%llu reclaimed=%llu "
+	stream_tag(2, "[dring-lane-stats] pid=%d acquired=%llu released=%llu exhausted=%llu reclaimed=%llu "
 	                    "held_now=%u pages=%u capacity=%u max=%u machmsg_ring=%llu machmsg_uds=%llu "
 	                    "tid_mismatch=%llu spin_hits=%llu spin_parks=%llu futex_waits=%llu futex_eagain=%llu "
 	                    "mmap_ok=%llu mmap_high=%llu mmap_fail=%llu dup_drop=%llu dup_uid=%llu dup_replay=%llu "
@@ -2634,7 +2634,7 @@ void __dserver_ring_lane_stats_dump(void) {
 	for (unsigned r = 0; r < GR_URS_COUNT; ++r) {
 		uint64_t c = __atomic_load_n(&gr_urs_counts[r], __ATOMIC_RELAXED);
 		if (c != 0) {
-			__simple_fprintf(2, "[dring-uds-reason-hist] pid=%d reason=%s count=%llu\n",
+			stream_tag(2, "[dring-uds-reason-hist] pid=%d reason=%s count=%llu\n",
 			                 (int)LINUX_SYSCALL(__NR_getpid), gr_urs_name((int)r), (unsigned long long)c);
 		}
 	}
@@ -3138,7 +3138,7 @@ int __dserver_plane_urgent_publish_wait(uint32_t op, const uint64_t* words, uint
 	 * [console-path] plane-status=-1 with this function's refusal macro printing nothing at all, which cannot
 	 * both be true if the -1 came from one of the five instrumented exits. A numbered mark at entry and at each
 	 * exit tells which one ran, and whether the function was entered at all. */
-	if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-enter] op=%u page=%p\n", (unsigned)op, (void*)page); }
+	if (__plane_steps_enabled()) { stream_tag(2, "[plane-enter] op=%u page=%p\n", (unsigned)op, (void*)page); }
 	if (page == NULL) { return -1; }
 	if (__atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0) { return -1; }
 	static uint32_t urgentSeqW = 0;
@@ -3166,9 +3166,9 @@ int __dserver_plane_urgent_publish_wait(uint32_t op, const uint64_t* words, uint
 		page->urgent_payload[u][w] = words[w];
 	}
 	__atomic_store_n(&page->urgent_state[u], DSERVER_PROCESS_CONTROL_URGENT_PENDING, __ATOMIC_RELEASE);
-	if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-claim-mark] C pre-doorbell op=%u\n", (unsigned)op); }
+	if (__plane_steps_enabled()) { stream_tag(2, "[plane-claim-mark] C pre-doorbell op=%u\n", (unsigned)op); }
 	int db = __dserver_ring_doorbell(-1);
-	if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-claim-mark] D post-doorbell op=%u db=%d\n", (unsigned)op, db); }
+	if (__plane_steps_enabled()) { stream_tag(2, "[plane-claim-mark] D post-doorbell op=%u db=%d\n", (unsigned)op, db); }
 	if (db >= 0) {
 		uint64_t one = 1;
 		(void)LINUX_SYSCALL3(__NR_write, db, &one, sizeof(one));
@@ -3194,7 +3194,7 @@ int __dserver_plane_urgent_publish_wait(uint32_t op, const uint64_t* words, uint
 		static int reported = 0;
 		if (!reported) {
 			reported = 1;
-			__simple_fprintf(2, "[urgent-wait-TIMEOUT] op=%u slot=%u mine=%u state=%u seq=%u\n",
+			stream_tag(2, "[urgent-wait-TIMEOUT] op=%u slot=%u mine=%u state=%u seq=%u\n",
 				(unsigned)op, (unsigned)u, (unsigned)mine,
 				(unsigned)__atomic_load_n(&page->urgent_state[u], __ATOMIC_ACQUIRE),
 				(unsigned)page->urgent_seq[u]);
@@ -3289,7 +3289,7 @@ int __dserver_plane_request_ex(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p
 			static int refused_once = 0;
 			if (!refused_once) {
 				refused_once = 1;
-				__simple_fprintf(2, "[plane-retry] first -1 op=%u tid=%d\n",
+				stream_tag(2, "[plane-retry] first -1 op=%u tid=%d\n",
 					(unsigned)op, (int)LINUX_SYSCALL(__NR_gettid));
 			}
 		}
@@ -3304,7 +3304,7 @@ int __dserver_plane_request_ex(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p
 		static int exhausted_reported = 0;
 		if (exhausted_reported < 8) {
 			++exhausted_reported;
-			__simple_fprintf(2, "[plane-exhausted] n=%d op=%u tid=%d attempts=9 status=%d\n",
+			stream_tag(2, "[plane-exhausted] n=%d op=%u tid=%d attempts=9 status=%d\n",
 				exhausted_reported, (unsigned)op, (int)LINUX_SYSCALL(__NR_gettid), (int)st);
 		}
 	}
@@ -3331,14 +3331,14 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 		static int __r_count = 0; \
 		if (__r_count < 8) { \
 			++__r_count; \
-			__simple_fprintf(2, "[plane-refuse] n=%d why=" why " op=%llu a=%llu b=%llu tid=%d\n", \
+			stream_tag(2, "[plane-refuse] n=%d why=" why " op=%llu a=%llu b=%llu tid=%d\n", \
 				__r_count, \
 				(unsigned long long)(op), (unsigned long long)(a), (unsigned long long)(b), \
 				(int)LINUX_SYSCALL(__NR_gettid)); \
 		} \
 	} while (0)
 	if (page == NULL) {
-		if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-exit] X1\\n"); }
+		if (__plane_steps_enabled()) { stream_tag(2, "[plane-exit] X1\\n"); }
 		__MLDR_PLANE_REFUSE("no-page", 0, 0);
 		return -1;
 	}
@@ -3354,14 +3354,14 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 			__plane_off = gr_environ_has("DARLING_GUEST_PLANE_OFF=1", sizeof("DARLING_GUEST_PLANE_OFF=1") - 1);
 		}
 		if (__plane_off) {
-			if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-exit] X2\\n"); }
+			if (__plane_steps_enabled()) { stream_tag(2, "[plane-exit] X2\\n"); }
 		__MLDR_PLANE_REFUSE("off", 0, 0);
 			return -1;
 		}
 	}
 	for (int waited_ms = 0; __atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0; ) {
 		if (waited_ms >= 200) {
-			if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-exit] X3\\n"); }
+			if (__plane_steps_enabled()) { stream_tag(2, "[plane-exit] X3\\n"); }
 		__MLDR_PLANE_REFUSE("not-ready", __atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE),
 				__atomic_load_n(&page->version, __ATOMIC_ACQUIRE));
 			return -1;
@@ -3374,7 +3374,7 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 	// the server does not read. Treated exactly like "no page": the caller's datagram fallback runs.
 	__MLDR_PLANE_STEP("D-version", op);
 	if (page->version != DSERVER_PROCESS_CONTROL_VERSION) {
-		if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-exit] X4\\n"); }
+		if (__plane_steps_enabled()) { stream_tag(2, "[plane-exit] X4\\n"); }
 		__MLDR_PLANE_REFUSE("version", __atomic_load_n(&page->version, __ATOMIC_ACQUIRE), DSERVER_PROCESS_CONTROL_VERSION);
 		return -1;
 	}
@@ -3418,7 +3418,7 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 		if (__plane_steps_enabled() && (t < 3 || (t % 500) == 0) && __claim_iters < 40) {
 			++__claim_iters;
 			uint32_t obs = __atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE);
-			__simple_fprintf(2, "[plane-claim-iter n=%d t=%d obs=%u expect=%u page=%p op=%u tid=%d]\n",
+			stream_tag(2, "[plane-claim-iter n=%d t=%d obs=%u expect=%u page=%p op=%u tid=%d]\n",
 				__claim_iters, t, (unsigned)obs, (unsigned)expect, (void*)page, (unsigned)(op), __diag_ring_tid());
 		}
 		if (expect != 0xffffffffu &&
@@ -3426,7 +3426,7 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 		        DSERVER_PROCESS_CONTROL_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			slot = 1;
 			if (t >= 2000) {
-				__simple_fprintf(2, "[plane-reclaim] op=%u t=%d gen=%u tid=%d\n",
+				stream_tag(2, "[plane-reclaim] op=%u t=%d gen=%u tid=%d\n",
 					(unsigned)op, t, (unsigned)claim_gen, __diag_ring_tid());
 			}
 			break;
@@ -3443,19 +3443,19 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 				__unblocked = 1;
 				unsigned long empty_set = 0;
 				(void)LINUX_SYSCALL4(14 /*rt_sigprocmask*/, 2 /*SIG_SETMASK*/, (long)&empty_set, 0, 8);
-				__simple_fprintf(2, "[plane-step n=unblock op=%u tid=%d]\n", (unsigned)(op), __diag_ring_tid());
+				stream_tag(2, "[plane-step n=unblock op=%u tid=%d]\n", (unsigned)(op), __diag_ring_tid());
 			}
 		}
-		if (__plane_steps_enabled() && (t < 3 || (t % 500) == 0)) { __simple_fprintf(2, "[plane-claim-mark] A pre-sleep op=%u t=%d\n", (unsigned)op, t); }
+		if (__plane_steps_enabled() && (t < 3 || (t % 500) == 0)) { stream_tag(2, "[plane-claim-mark] A pre-sleep op=%u t=%d\n", (unsigned)op, t); }
 		__MLDR_PLANE_STEP("N-sleep-enter", op);
 		(void)LINUX_SYSCALL6(__NR_nanosleep, ts, 0, 0, 0, 0, 0);
 		__MLDR_PLANE_STEP("O-sleep-done", op);
-		if (__plane_steps_enabled() && (t < 3 || (t % 500) == 0)) { __simple_fprintf(2, "[plane-claim-mark] B post-sleep op=%u t=%d\n", (unsigned)op, t); }
+		if (__plane_steps_enabled() && (t < 3 || (t % 500) == 0)) { stream_tag(2, "[plane-claim-mark] B post-sleep op=%u t=%d\n", (unsigned)op, t); }
 	}
 	if (!slot) {
 		// The reason that matters most: the slot is held by another request of THIS process. Its op and sequence are
 		// printed with the state, so "another thread is stuck in the plane" is read rather than inferred.
-		if (__plane_steps_enabled()) { __simple_fprintf(2, "[plane-exit] X5\\n"); }
+		if (__plane_steps_enabled()) { stream_tag(2, "[plane-exit] X5\\n"); }
 		__MLDR_PLANE_REFUSE("no-slot", __atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE),
 			((unsigned long long)__atomic_load_n(&page->request_op, __ATOMIC_ACQUIRE) << 32)
 			| (unsigned long long)__atomic_load_n(&page->request_seq, __ATOMIC_ACQUIRE));
@@ -3567,7 +3567,7 @@ plane_request_again:
 				plane_wait_elapsed = nowms - plane_wait_started;
 			}
 			if (plane_attempts < 3 && plane_wait_started != 0 && plane_wait_elapsed >= 2000) {
-				__simple_fprintf(2, "[plane-republish] op=%u attempt=%d state=%u rseq=%u tid=%d\n",
+				stream_tag(2, "[plane-republish] op=%u attempt=%d state=%u rseq=%u tid=%d\n",
 					(unsigned)op, plane_attempts,
 					(unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE),
 					(unsigned)page->reply_seq, (int)LINUX_SYSCALL(__NR_gettid));
@@ -3580,7 +3580,7 @@ plane_request_again:
 		static int __release_held = 0;
 		if (!__release_held) {
 			__release_held = 1;
-			__simple_fprintf(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
+			stream_tag(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
 				(unsigned)__atomic_load_n(&(page)->request_op, __ATOMIC_ACQUIRE),
 				(unsigned)__atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE),
 				(unsigned)__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE),
@@ -3593,7 +3593,7 @@ plane_request_again:
 			}
 			if (++slow >= 5000 && !planeSlowReported) {
 				planeSlowReported = 1;
-				__simple_fprintf(2, "[plane-slow op=%u state=%u rseq=%u rs=%d rq=%u tid=%d]\n",
+				stream_tag(2, "[plane-slow op=%u state=%u rseq=%u rs=%d rq=%u tid=%d]\n",
 					(unsigned)op, (unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE),
 					(unsigned)page->reply_seq, (int)page->reply_status,
 					(unsigned)__atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE),
@@ -3618,7 +3618,7 @@ plane_request_again:
 		static int __release_held = 0;
 		if (!__release_held) {
 			__release_held = 1;
-			__simple_fprintf(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
+			stream_tag(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
 				(unsigned)__atomic_load_n(&(page)->request_op, __ATOMIC_ACQUIRE),
 				(unsigned)__atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE),
 				(unsigned)__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE),
@@ -4180,10 +4180,10 @@ void __dserver_ring_maybe_run_duplex_selftest(void) {
 	uint32_t expect = dserver_ring_duplex_echo_transform(arg);
 	// stable, greppable single line for the D3 gate. PASS only iff rc==0 AND echo matches.
 	if (rc == 0 && result == expect) {
-		__simple_fprintf(2, "[dring-duplex-selftest] PASS rc=0 arg=0x%x result=0x%x expect=0x%x\n",
+		stream_tag(2, "[dring-duplex-selftest] PASS rc=0 arg=0x%x result=0x%x expect=0x%x\n",
 			arg, result, expect);
 	} else {
-		__simple_fprintf(2, "[dring-duplex-selftest] FAIL rc=%d arg=0x%x result=0x%x expect=0x%x\n",
+		stream_tag(2, "[dring-duplex-selftest] FAIL rc=%d arg=0x%x result=0x%x expect=0x%x\n",
 			rc, arg, result, expect);
 	}
 }
@@ -4628,7 +4628,7 @@ void __dserver_ring_maybe_run_d6_munmap_proof(uint32_t self_task_name) {
 	// (1) mmap a real anonymous page locally (PROT_READ|WRITE, MAP_PRIVATE|ANON).
 	long pg = LINUX_SYSCALL(__NR_mmap, 0, 4096, 0x3 /*RW*/, 0x22 /*PRIVATE|ANON*/, -1, 0);
 	if (pg < 0 || pg == 0) {
-		__simple_fprintf(2, "[dring-d6-munmap] FAIL mmap rc=%ld\n", pg);
+		stream_tag(2, "[dring-d6-munmap] FAIL mmap rc=%ld\n", pg);
 		return;
 	}
 	*((volatile char*)pg) = 0x5A; // fault the page in so there is something to munmap.
@@ -4640,9 +4640,9 @@ void __dserver_ring_maybe_run_d6_munmap_proof(uint32_t self_task_name) {
 	int rc = __dserver_ring_mach_vm_deallocate_duplex(self_task_name, (uint64_t)pg, 4096, &code);
 	g_d6_proof_force = 0;
 	if (rc == 0) {
-		__simple_fprintf(2, "[dring-d6-munmap] PASS rc=0 code=%d addr=0x%lx (real caller-S2C munmap over duplex)\n", code, (unsigned long)pg);
+		stream_tag(2, "[dring-d6-munmap] PASS rc=0 code=%d addr=0x%lx (real caller-S2C munmap over duplex)\n", code, (unsigned long)pg);
 	} else {
-		__simple_fprintf(2, "[dring-d6-munmap] FAIL rc=%d (server declined / transport miss -- not armed?)\n", rc);
+		stream_tag(2, "[dring-d6-munmap] FAIL rc=%d (server declined / transport miss -- not armed?)\n", rc);
 	}
 }
 
@@ -4778,7 +4778,7 @@ int __dserver_ring_mach_msg_overwrite(void* msg, int32_t option, uint32_t send_s
 		// process so a boot log is never flooded.
 		gr_machmsg_fallback_no_lane++;
 		if (gr_machmsg_fallback_no_lane <= 4) {
-			__simple_fprintf(2, "[dring-machmsg-fallback] pid=%d tid=%d reason=no-lane count=%u\n",
+			stream_tag(2, "[dring-machmsg-fallback] pid=%d tid=%d reason=no-lane count=%u\n",
 				(int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid),
 				(unsigned)gr_machmsg_fallback_no_lane);
 		}

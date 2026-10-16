@@ -45,7 +45,7 @@ restart:
 	// matched against the pid-tagged lines of the same log. Bounded.
 	if (ret > 0 && emitted_wait4 < 40) {
 		++emitted_wait4;
-		__simple_fprintf(2, "[wait4 pid=%d raw=0x%x]\n", ret, (unsigned)*status);
+		stream_tag(2, "[wait4 pid=%d raw=0x%x]\n", ret, (unsigned)*status);
 	}
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
