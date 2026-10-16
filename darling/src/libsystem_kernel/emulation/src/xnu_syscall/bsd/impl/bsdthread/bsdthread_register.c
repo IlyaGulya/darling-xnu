@@ -62,14 +62,27 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 	wqueue_entry_point = (bsdwqthread_entry_t) wqthread;
 	g_pth_regdata = *pth_regdata;
 	{
-		// REGISTRATION RECORD (unconditional, bounded): the new thread's TSD base is established only when the process's
-		// registered tsd_offset is non-zero, so whether a process registered AT ALL, and with which offset, decides
-		// whether its threads can run guest code without faulting at tsd+8. Printing it here makes that a measurement.
+		// REGISTRATION RECORD (bounded, on fd 2): the new thread's TSD base is established only when the
+		// process's registered tsd_offset is non-zero, so whether a process registered AT ALL, and with
+		// which offset, decides whether its threads can run guest code without faulting at tsd+8. Printing
+		// it here makes that a measurement.
+		//
+		// WHY fd 2 AND NOT fd 1, MEASURED 2026-10-16 (evidence/ios-ci-rung): __simple_printf writes to the
+		// process's OWN stdout, so a guest `cat > contents.xcworkspacedata <<EOF` wrote this line INTO the
+		// file, ahead of the XML, and Xcode's project loader then refused the file ("Unable to read project
+		// ... Could not open workspace file at .../contents.xcworkspacedata"). The same mechanism put the
+		// line where a harness expected a digest (`installed-sha=[reg pid=1486829 ...]`). The diagnostic
+		// stream of this runtime is fd 2 (see the open probes in fcntl/open.c), so this record follows it
+		// and cannot alter the bytes a guest command writes to stdout.
+		//
+		// It must also stay libc-free: this runs at pthread registration, which in a bootstrap process is
+		// early enough that a libc call (getenv) here faulted the rootless shellspawn with SIGSEGV at
+		// address 0 -- __simple_fprintf is a raw write(2) syscall and adds no dependency.
 		static unsigned g_reg_printed = 0;
 		unsigned n = __atomic_fetch_add(&g_reg_printed, 1, __ATOMIC_RELAXED);
 		if (n < 24) {
 			extern int getpid(void);
-			__simple_printf("[reg pid=%d tsd_offset=%u pthsize=%d dispatch=%u rtk=%u mts=%u]\n",
+			__simple_fprintf(2, "[reg pid=%d tsd_offset=%u pthsize=%d dispatch=%u rtk=%u mts=%u]\n",
 				(int)getpid(), (unsigned)g_pth_regdata.tsd_offset, pthsize,
 				(unsigned)g_pth_regdata.dispatch_queue_offset,
 				(unsigned)g_pth_regdata.return_to_kernel_offset,
