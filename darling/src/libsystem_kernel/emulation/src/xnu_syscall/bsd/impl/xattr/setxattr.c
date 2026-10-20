@@ -6,6 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
+#include <darling/emulation/xattr_names.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
@@ -18,6 +19,10 @@ long sys_setxattr(const char* path, const char* name, const void* value,
 
 	if (pos != 0)
 		return -ERANGE;
+
+	char linux_name[XATTR_LINUX_NAME_MAX];
+	if (xattr_linux_name(name, linux_name, sizeof(linux_name)) != 0)
+		return -ENAMETOOLONG;
 
 #ifdef EUNION
 	// E-UNION xattr policy:
@@ -44,17 +49,17 @@ long sys_setxattr(const char* path, const char* name, const void* value,
 		return errno_linux_to_bsd(ret);
 
 	if (options & XATTR_NOFOLLOW)
-		ret = LINUX_SYSCALL(__NR_lsetxattr, vc.path, name, value, size);
+		ret = LINUX_SYSCALL(__NR_lsetxattr, vc.path, linux_name, value, size);
 	else
-		ret = LINUX_SYSCALL(__NR_setxattr, vc.path, name, value, size);
+		ret = LINUX_SYSCALL(__NR_setxattr, vc.path, linux_name, value, size);
 #else
 	if (options & XATTR_NOFOLLOW)
 	{
-		ret = LINUX_SYSCALL(__NR_lsetxattr, path, name, value, size);
+		ret = LINUX_SYSCALL(__NR_lsetxattr, path, linux_name, value, size);
 	}
 	else
 	{
-		ret = LINUX_SYSCALL(__NR_setxattr, path, name, value, size);
+		ret = LINUX_SYSCALL(__NR_setxattr, path, linux_name, value, size);
 	}
 #endif
 

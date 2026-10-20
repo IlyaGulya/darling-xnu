@@ -49,31 +49,6 @@
 
 extern _libkernel_functions_t _libkernel_functions;
 
-// TEMPORARY DIAGNOSTIC (follow-up 34, diag branch, reverted before shipping): the CHILD's descriptor table
-// before and after the file actions, written to a FIXED file so the sink cannot be missed (the f33 attempt
-// gated on MLDR_DIAG_LOG and printed nothing). Bounded: fds 0..31, fcntl(F_GETFD) flags, one line each, no
-// other behaviour, no stdio.
-static void psfa_fd_diag(const char* moment)
-{
-	int dfd = sys_open("/private/var/tmp/psfa-fd-diag.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-	if (dfd < 0) {
-		return;
-	}
-	char line[192];
-	for (int fd = 0; fd < 32; fd++) {
-		int fl = sys_fcntl(fd, F_GETFD, 0);
-		if (fl < 0) {
-			continue;
-		}
-		int n = __simple_sprintf(line, "[fd-diag] %s pid=%d fd=%d fdflags=0x%x\n", moment,
-			(int)LINUX_SYSCALL(__NR_getpid), fd, fl);
-		if (n > 0) {
-			sys_write(dfd, line, n);
-		}
-	}
-	sys_close(dfd);
-}
-
 long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
 		char** argvp, char** envp)
 {
@@ -104,7 +79,6 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
 		_libkernel_functions->posix_spawn_child();
 
 no_fork:
-		psfa_fd_diag("emul-child-start");
 		if (desc && desc->attrp)
 		{
 			if (desc->attrp->psa_flags & POSIX_SPAWN_RESETIDS)
@@ -336,8 +310,6 @@ no_fork:
 
 			//__simple_kprintf("act count (on finish): %d\n", desc->factp->psfa_act_count);
 		}
-
-		psfa_fd_diag("emul-post-actions");
 
 		char binprefs[64];
 		if (desc && desc->attrp && desc->attrp->psa_binprefs[0])

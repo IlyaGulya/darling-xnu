@@ -9,6 +9,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/xattr_names.h>
 
 #ifdef __NR_fstat64
 	#define STAT_CALL __NR_fstat64
@@ -49,6 +50,27 @@ long sys_flistxattr(int fd, char* namebuf, unsigned long size, int options)
 
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
+
+	if (size != 0 && ret > 0)
+	{
+		int in = 0, out = 0;
+		while (in < ret)
+		{
+			const char* nm = namebuf + in;
+			int nlen = 0;
+			while (in + nlen < ret && nm[nlen] != '\0')
+				nlen++;
+			char guest[XATTR_LINUX_NAME_MAX];
+			if (xattr_guest_name(nm, guest, sizeof(guest)) == 0)
+			{
+				int glen = (int)strlen(guest) + 1;
+				memmove(namebuf + out, guest, glen);
+				out += glen;
+			}
+			in += nlen + 1;
+		}
+		ret = out;
+	}
 
 	return ret;
 }

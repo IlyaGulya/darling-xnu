@@ -7,6 +7,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
+#include <darling/emulation/xattr_names.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 
 #define XATTR_NOFOLLOW	1
@@ -56,14 +57,15 @@ long sys_listxattr(const char* path, char* namebuf, unsigned long size, int opti
 			int nlen = 0;
 			while (in + nlen < ret && nm[nlen] != '\0')
 				nlen++;
-			int entry = nlen + 1; // include the NUL terminator
-			if (!vchroot_xattr_is_marker(nm))
+			(void)nlen;
+			char guest[XATTR_LINUX_NAME_MAX];
+			if (xattr_guest_name(nm, guest, sizeof(guest)) == 0)
 			{
-				if (out != in)
-					memmove(namebuf + out, nm, entry);
-				out += entry;
+				int glen = (int)strlen(guest) + 1;
+				memmove(namebuf + out, guest, glen);
+				out += glen;
 			}
-			in += entry;
+			in += nlen + 1;
 		}
 		ret = out;
 	}

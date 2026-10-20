@@ -6,6 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
+#include <darling/emulation/xattr_names.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
@@ -14,6 +15,7 @@
 long sys_removexattr(const char* path, const char* name, int options)
 {
 	int ret;
+	char linux_name[XATTR_LINUX_NAME_MAX];
 
 #ifdef EUNION
 	// E-UNION xattr policy (mirrors setxattr):
@@ -39,14 +41,14 @@ long sys_removexattr(const char* path, const char* name, int options)
 		return errno_linux_to_bsd(ret);
 
 	if (options & XATTR_NOFOLLOW)
-		ret = LINUX_SYSCALL(__NR_lremovexattr, vc.path, name);
+		ret = LINUX_SYSCALL(__NR_lremovexattr, vc.path, linux_name);
 	else
-		ret = LINUX_SYSCALL(__NR_removexattr, vc.path, name);
+		ret = LINUX_SYSCALL(__NR_removexattr, vc.path, linux_name);
 #else
 	if (options & XATTR_NOFOLLOW)
-		ret = LINUX_SYSCALL(__NR_lremovexattr, path, name);
+		ret = LINUX_SYSCALL(__NR_lremovexattr, path, linux_name);
 	else
-		ret = LINUX_SYSCALL(__NR_removexattr, path, name);
+		ret = LINUX_SYSCALL(__NR_removexattr, path, linux_name);
 #endif
 
 	if (ret < 0)
