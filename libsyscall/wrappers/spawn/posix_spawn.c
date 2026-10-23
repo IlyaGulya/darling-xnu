@@ -28,6 +28,7 @@
 #define CONFIG_MEMORYSTATUS 1 // <rdar://problem/13604997>
 #include <sys/types.h> /* for user_size_t */
 #include <spawn.h>
+#include <darling/emulation/common/simple.h>
 #include <spawn_private.h>
 #include <sys/spawn_internal.h>
 #include <sys/process_policy.h>
@@ -2647,6 +2648,30 @@ posix_spawnattr_set_jetsam_ttr_np(const posix_spawnattr_t * __restrict attr, uin
  *		call is expected to either be a 0 or an errno, rather than a
  *		0 or a -1, with the 'errno' variable being set.
  */
+
+/* Gated by DARLING_DIAG=spawn: a guest process's stderr is DATA for its caller, and the in-process diagnostics
+ * registry (docs/tooling.md) is where such switches belong. */
+static int __darl_spawn_diag_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("DARLING_DIAG");
+		on = 0;
+		if (e != NULL) {
+			/* no strstr here: compare the token list by hand */
+			const char *p = e;
+			while (*p != 0) {
+				const char *start = p;
+				while (*p != 0 && *p != ',') p++;
+				if ((size_t)(p - start) == 5 && start[0] == 's' && start[1] == 'p' && start[2] == 'a' &&
+				    start[3] == 'w' && start[4] == 'n') { on = 1; break; }
+				if (*p == ',') p++;
+			}
+		}
+	}
+	return on;
+}
+
 extern int __posix_spawn(pid_t * __restrict, const char * __restrict,
     struct _posix_spawn_args_desc *,
     char *const argv[__restrict], char *const envp[__restrict]);
@@ -2742,6 +2767,17 @@ posix_spawn(pid_t * __restrict pid, const char * __restrict path,
 out:
 	if (ret < 0) {
 		ret = errno;
+		/* NAME A SPAWN FAILURE. MEASURED 2026-10-23: the iOS build workload failed with
+		 * "unable to spawn process '…/clang' (Input/output error)" and, in another arm, "(Bad file descriptor)", with
+		 * nothing in any log to say which stage produced it. Bounded per process, one line, raw write. */
+		if ((ret == EIO || ret == EBADF) && __darl_spawn_diag_on()) {
+			static int __spawn_fail_reported = 0;
+			if (__spawn_fail_reported < 4) {
+				__spawn_fail_reported++;
+				__simple_printf("[spawn-fail] n=%d errno=%d path=%s pid=%d\n",
+					__spawn_fail_reported, ret, path ? path : "(null)", pid ? *pid : -1);
+			}
+		}
 	}
 	errno = saveerrno;
 	return ret;
