@@ -3289,11 +3289,19 @@ int __dserver_plane_request_ex(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p
 			static int refused_once = 0;
 			if (!refused_once) {
 				refused_once = 1;
-				stream_tag(2, "[plane-retry] first -1 op=%u tid=%d\n",
+				__simple_printf("[plane-retry] first -1 op=%u tid=%d\n",
 					(unsigned)op, (int)LINUX_SYSCALL(__NR_gettid));
 			}
 		}
-		LINUX_SYSCALL(__NR_sched_yield);
+		/* A YIELD IS NOT A WAIT. MEASURED 2026-10-23: `[plane-timeout] op=19 state=0 seq=30 mine=29 rstate=2` --
+		 * the slot was taken by another thread between our publish and the reply, and nine sched_yield attempts
+		 * never gave the competing transaction time to finish, so the caller fell back to the retired datagram and
+		 * aborted. Sleep one millisecond per attempt instead: the competitor's round trip is microseconds, and the
+		 * whole bound stays single-digit milliseconds. */
+		{
+			long ts[2] = {0, 1000000L};
+			(void)LINUX_SYSCALL6(__NR_nanosleep, ts, 0, 0, 0, 0, 0);
+		}
 	}
 	/* AN EXHAUSTED RETRY MUST BE NAMEABLE (measured while chasing the mod_refs abort). The first -1 prints
 	 * `[plane-retry]`, which says only that a retry HAPPENED; the exit that actually decides the caller's fate
@@ -3304,7 +3312,7 @@ int __dserver_plane_request_ex(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p
 		static int exhausted_reported = 0;
 		if (exhausted_reported < 8) {
 			++exhausted_reported;
-			stream_tag(2, "[plane-exhausted] n=%d op=%u tid=%d attempts=9 status=%d\n",
+			__simple_printf("[plane-exhausted] n=%d op=%u tid=%d attempts=9 status=%d\n",
 				exhausted_reported, (unsigned)op, (int)LINUX_SYSCALL(__NR_gettid), (int)st);
 		}
 	}
@@ -3331,7 +3339,7 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 		static int __r_count = 0; \
 		if (__r_count < 8) { \
 			++__r_count; \
-			stream_tag(2, "[plane-refuse] n=%d why=" why " op=%llu a=%llu b=%llu tid=%d\n", \
+			__simple_printf("[plane-refuse] n=%d why=" why " op=%llu a=%llu b=%llu tid=%d\n", \
 				__r_count, \
 				(unsigned long long)(op), (unsigned long long)(a), (unsigned long long)(b), \
 				(int)LINUX_SYSCALL(__NR_gettid)); \
@@ -3628,6 +3636,21 @@ plane_request_again:
 		DSERVER_PROCESS_CONTROL_RELEASE(page);
 	}
 	if (seenState != DSERVER_PROCESS_CONTROL_DONE || seenSeq != mine) {
+		/* A GIVE-UP MUST NAME WHAT IT SAW. MEASURED 2026-10-23: `[plane-exhausted] op=19` was the only line a
+		 * failing run produced, so "the server never claimed the request" and "the server claimed it and the reply
+		 * never arrived" were indistinguishable -- and they have different fixes. Bounded per process, always on,
+		 * allocation-free, like the rest of this file's instruments. */
+		static int __timeout_reported = 0;
+		if (__timeout_reported < 4) {
+			++__timeout_reported;
+			__simple_printf("[plane-timeout] n=%d op=%u state=%u seq=%llu mine=%llu rstate=%u tid=%d\n",
+				__timeout_reported, (unsigned)op,
+				(unsigned)__atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE),
+				(unsigned long long)__atomic_load_n(&page->request_seq, __ATOMIC_ACQUIRE),
+				(unsigned long long)mine,
+				(unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE),
+				(int)LINUX_SYSCALL(__NR_gettid));
+		}
 		return -1;
 	}
 	__MLDR_PLANE_STEP("M-returning", op);
