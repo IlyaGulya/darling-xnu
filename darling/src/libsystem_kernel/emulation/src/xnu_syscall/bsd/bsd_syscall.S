@@ -1,6 +1,8 @@
 .text
 .globl __darling_bsd_syscall
+#ifndef DARLING_BSD_SYSCALL_HOST_TEST
 .private_extern __darling_bsd_syscall
+#endif
 
 #if defined(__x86_64__)
 
@@ -17,17 +19,23 @@ Lentry_hook:
 	# the guest; the contract's first claim is what catches it.
 	call	__darling_bsd_syscall_trace_entry
 	.space 8, 0x90
+	# SYS.h leaf stubs enter with rsp%16 == 0; custom stubs such as
+	# __fork align before calling and enter with rsp%16 == 8. Preserve
+	# the incoming argument frame, but always align before calling C.
+	pushq	%rbp
+	movq	%rsp, %rbp
+	andq	$-16, %rsp
 	movq    ___bsd_syscall_table@GOTPCREL(%rip), %r10
 	movq	(%r10,%rax,8), %r10
 	test	%r10, %r10
 	jz		.no_sys
 	# Re-push possible 7th and 8th arg
-	movq	24(%rsp), %r11
+	movq	32(%rbp), %r11
 	pushq	%r11
-	movq	24(%rsp), %r11
+	movq	24(%rbp), %r11
 	pushq	%r11
 	call	*%r10
-	addq	$16, %rsp
+	leave
 .std_ret:
 Lexit_hook:
 	.space 13, 0x90
@@ -35,6 +43,7 @@ Lexit_hook:
 .no_sys:
 	movq	%rax, %rdi
 	call	___unknown_syscall
+	leave
 	jmp		.std_ret
 
 # step A: trampoline copied from xtrace's proven pattern, calling an EMPTY C body.
@@ -69,7 +78,11 @@ __darling_bsd_syscall_trace_entry:
 
 
 
+#ifdef DARLING_BSD_SYSCALL_HOST_TEST
+.data
+#else
 .section        __DATA,__data
+#endif
 .globl __darling_bsd_syscall_entry
 .globl __darling_bsd_syscall_exit
 __darling_bsd_syscall_entry:
@@ -140,5 +153,9 @@ __darling_bsd_syscall_exit:
 
 #else
 #	error Missing assembly
+#endif
+
+#ifdef DARLING_BSD_SYSCALL_HOST_TEST
+.section .note.GNU-stack,"",@progbits
 #endif
 
