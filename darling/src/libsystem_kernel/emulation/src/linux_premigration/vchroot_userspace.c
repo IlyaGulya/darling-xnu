@@ -1578,13 +1578,28 @@ int vchroot_prepare_create(const char* guest)
 	return 0;
 }
 
-int vchroot_prepare_create_path(const char* guest, char* out, int cap)
+int vchroot_prepare_create_path(const char* guest, char* out, int cap, int exclusive)
 {
+	if (!eunion_manage(guest))
+		return 0;
+	if (exclusive) {
+		struct eunion_resolver resolver = eunion_current_resolver();
+		struct eunion_resolver_result resolution;
+		if (eunion_resolve_path(&resolver, guest, &resolution) != 0)
+			return -LINUX_ENAMETOOLONG;
+		if (resolution.layer == EUNION_RESOLVER_ERROR)
+			return resolution.error;
+		if (resolution.layer == EUNION_RESOLVER_UPPER ||
+			resolution.layer == EUNION_RESOLVER_LOWER)
+			return -LINUX_EEXIST;
+	} else {
+		int r = vchroot_prepare_write(guest);
+		if (r < 0)
+			return r;
+	}
 	int r = vchroot_prepare_create(guest);
 	if (r < 0)
 		return r;
-	if (!eunion_manage(guest))
-		return 0;
 	if (eunion_host_path(prefix_path, prefix_path_len, guest, out, cap) < 0)
 		return -LINUX_ENAMETOOLONG;
 	return 1;
@@ -1931,6 +1946,32 @@ void vchroot_dir_rewind(int fd)
 	vchroot_dir_closed(fd);
 }
 
+int vchroot_dir_seek(int fd, long long offset, int whence, long long* result)
+{
+	struct eunion_dir_state* s = eunion_dir_find(fd);
+	if (!s || !s->ready)
+		return 0;
+	*result = -LINUX_EINVAL;
+	if (whence == 1) { // SEEK_CUR
+		if (offset < -(long long)s->cursor ||
+				offset > (long long)(s->names.used - s->cursor))
+			return 1;
+		offset += (long long)s->cursor;
+	} else if (whence != 0) { // SEEK_SET
+		return 1;
+	}
+	if (offset < 0 || (unsigned long long)offset > s->names.used)
+		return 1;
+	// Only cookies emitted at name boundaries are valid.
+	if (offset != 0 && s->names.data[offset - 1] != '\0')
+		return 1;
+	s->cursor = (size_t)offset;
+	*result = offset;
+	if (offset == 0 && whence == 0)
+		vchroot_dir_rewind(fd);
+	return 1;
+}
+
 static struct eunion_dir_state* eunion_dir_alloc(int fd)
 {
 	struct eunion_dir_state* s = eunion_dir_find(fd);
@@ -2023,7 +2064,7 @@ static unsigned char eunion_dt_from_mode(unsigned int mode)
 // DT_UNKNOWN fallback rather than dropping it -- a missing entry is worse than an
 // unknown type a caller can recover from with its own stat.
 static int eunion_emit_dirent(char* out, int cap, int used,
-		const char* dirguest, const char* name)
+		const char* dirguest, const char* name, size_t next_offset)
 {
 	int nl = (int)strlen(name) + 1;
 	int hdr = (int)__builtin_offsetof(struct linux_dirent64, d_name);
@@ -2066,7 +2107,7 @@ static int eunion_emit_dirent(char* out, int cap, int used,
 
 	struct linux_dirent64* de = (struct linux_dirent64*) (out + used);
 	de->d_ino = dino ? dino : 1; // real inode; 1 only as a last-resort fallback
-	de->d_off = 0;
+	de->d_off = next_offset;
 	de->d_reclen = (unsigned short) reclen;
 	de->d_type = dtype;
 	memcpy(de->d_name, name, nl);
@@ -2154,11 +2195,12 @@ int vchroot_getdents_merge(int fd, char* out, int cap)
 	while (s->cursor < s->names.used)
 	{
 		const char* name = s->names.data + s->cursor;
-		int w = eunion_emit_dirent(out, cap, written, s->guest, name);
+		size_t next_offset = s->cursor + strlen(name) + 1;
+		int w = eunion_emit_dirent(out, cap, written, s->guest, name, next_offset);
 		if (!w)
 			return written ? written : -LINUX_EINVAL;
 		written += w;
-		s->cursor += strlen(name) + 1;
+		s->cursor = next_offset;
 	}
 	return written; // 0 when cursor reaches used -> end of merged stream
 }

@@ -12,12 +12,10 @@ add_subdirectory(emulation)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -msse -msse2 -msse3 -w -fblocks -ffreestanding")
 
-# Why -bind_at_load is necessary:
-# I couldn't find something like -Bsymbolic in Apple's ld
-# -> internal functions are being resolved by dyld
-# -> dyld places stubs -> stubs go into dyld_stub_binder at first use
-# -> there is a temporary loss of 16-byte stack alignment in __darling_bsd_syscall
-# -> dyld_stub_binder checks for this and bails out with a SIGSEGV
+# Keep eager binding for the syscall runtime's internal symbols. The x86-64
+# dispatcher now preserves its incoming argument frame and aligns every C
+# handler call, including custom stubs such as fork; lazy binder alignment is
+# no longer a reason to rely on this option as a stack-ABI workaround.
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D__DARWIN_UNIX03 -fPIC -w -nostdinc -Wl,-bind_at_load")
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib")
 

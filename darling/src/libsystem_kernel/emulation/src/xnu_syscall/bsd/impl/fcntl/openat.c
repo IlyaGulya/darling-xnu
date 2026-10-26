@@ -194,19 +194,20 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
 			return errno_linux_to_bsd(union_path);
 	}
 	if (union_path == 0 && mutating) {
-		int wr = vchroot_prepare_write(guest_path);
-		if (wr < 0)
-			return errno_linux_to_bsd(wr);
+		int wr;
 		if (flags & BSD_O_CREAT) {
-			wr = vchroot_prepare_create_path(guest_path, upper_path, sizeof(upper_path));
-			if (wr < 0)
-				return errno_linux_to_bsd(wr);
+			wr = vchroot_prepare_create_path(guest_path, upper_path,
+				sizeof(upper_path), flags & O_EXCL);
 			if (wr > 0) {
 				strcpy(vc.path, upper_path);
 				vc.dfd = LINUX_AT_FDCWD;
 				use_upper_path = 1;
 			}
+		} else {
+			wr = vchroot_prepare_write(guest_path);
 		}
+		if (wr < 0)
+			return errno_linux_to_bsd(wr);
 	}
 #endif
 

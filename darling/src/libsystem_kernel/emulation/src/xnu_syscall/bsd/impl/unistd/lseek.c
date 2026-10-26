@@ -11,6 +11,10 @@
 long long sys_lseek(int fd, long long offset, int whence)
 {
 	long long ret;
+#ifdef EUNION
+	if (vchroot_dir_seek(fd, offset, whence, &ret))
+		return ret < 0 ? errno_linux_to_bsd(ret) : ret;
+#endif
 
 #ifdef SYS__llseek
 	long long roff;

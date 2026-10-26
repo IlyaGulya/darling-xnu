@@ -6,23 +6,44 @@
 #include <sys/errno.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/conversion/dirent/getdirentries.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/xattr/getattrlist_pack.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
 
-#ifndef LINUX_AT_SYMLINK_NOFOLLOW
-#define LINUX_AT_SYMLINK_NOFOLLOW 0x100
-#endif
 
 #ifndef LINUX_O_RDONLY
 #define LINUX_O_RDONLY    0
 #endif
 #define LINUX_O_DIRECTORY 0200000
 #define LINUX_SEEK_SET 0
+#define LINUX_SEEK_CUR 1
+
+static long bulk_getdents(int fd, char* buffer, size_t size)
+{
+#ifdef EUNION
+	return vchroot_getdents_merge(fd, buffer, size);
+#else
+	return LINUX_SYSCALL(__NR_getdents64, fd, buffer, size);
+#endif
+}
+
+static int bulk_entry_path(int fd, const char* name, unsigned int flags,
+		struct vchroot_expand_args* path)
+{
+	size_t length = strlen(name);
+	if (length >= sizeof(path->path))
+		return -1;
+	memcpy(path->path, name, length + 1);
+	path->dfd = fd;
+	path->flags = flags;
+	return vchroot_expand(path);
+}
 
 static int is_dot_or_dotdot(const char* name)
 {
@@ -37,14 +58,18 @@ static int is_dot_or_dotdot(const char* name)
 
 static unsigned int dir_entry_count(int dirfd, const char* name)
 {
-	int subfd = LINUX_SYSCALL(__NR_openat, dirfd, name, LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
+	struct vchroot_expand_args path;
+	if (bulk_entry_path(dirfd, name, VCHROOT_FOLLOW, &path) < 0)
+		return 0;
+	int subfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path.path,
+		LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
 	if (subfd < 0)
 		return 0;
 
 	unsigned int n = 0;
 	char buf[2048];
 	while (1) {
-		long r = LINUX_SYSCALL(__NR_getdents64, subfd, buf, sizeof(buf));
+		long r = bulk_getdents(subfd, buf, sizeof(buf));
 		if (r <= 0)
 			break;
 		for (char* it = buf; it < buf + r; it += ((struct linux_dirent64*) it)->d_reclen) {
@@ -75,13 +100,15 @@ long sys_getattrlistbulk(int fd, struct xnu_attrlist* alist, void* attributeBuff
 
 	while (1) {
 		char dbuf[4096];
-		long n = LINUX_SYSCALL(__NR_getdents64, fd, dbuf, sizeof(dbuf));
+		long long committed_off = sys_lseek(fd, 0, LINUX_SEEK_CUR);
+		if (committed_off < 0)
+			return committed_off;
+		long n = bulk_getdents(fd, dbuf, sizeof(dbuf));
 		if (n < 0)
 			return errno_linux_to_bsd(n);
 		if (n == 0)
 			return count;
 
-		long long committed_off = -1;
 		int stopped_early = 0;
 
 		for (char* iter = dbuf; iter < dbuf + n; ) {
@@ -106,11 +133,15 @@ long sys_getattrlistbulk(int fd, struct xnu_attrlist* alist, void* attributeBuff
 				if (objtype == DARLING_DTAPE_VNON) {
 					struct linux_stat lst;
 					long sr;
+					struct vchroot_expand_args path;
+					sr = bulk_entry_path(fd, de->d_name, 0, &path);
+					if (sr >= 0) {
 #ifdef __NR_newfstatat
-					sr = LINUX_SYSCALL(__NR_newfstatat, fd, de->d_name, &lst, LINUX_AT_SYMLINK_NOFOLLOW);
+						sr = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, path.path, &lst, LINUX_AT_SYMLINK_NOFOLLOW);
 #else
-					sr = LINUX_SYSCALL(__NR_fstatat64, fd, de->d_name, &lst, LINUX_AT_SYMLINK_NOFOLLOW);
+						sr = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, path.path, &lst, LINUX_AT_SYMLINK_NOFOLLOW);
 #endif
+					}
 					if (sr >= 0)
 						objtype = darling_objtype_from_mode(lst.st_mode);
 				}

@@ -33,7 +33,7 @@ long sys_mkdirat(int fd, const char* path, unsigned int mode)
 	if (union_path < 0)
 		return errno_linux_to_bsd(union_path);
 	if (union_path == 0) {
-		int wr = vchroot_prepare_create_path(guest_path, vc.path, sizeof(vc.path));
+		int wr = vchroot_prepare_create_path(guest_path, vc.path, sizeof(vc.path), 1);
 		if (wr < 0)
 			return errno_linux_to_bsd(wr);
 		prepared_create_path = wr > 0;

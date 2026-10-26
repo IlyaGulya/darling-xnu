@@ -6,6 +6,7 @@
 #include <darling/emulation/conversion/dirent/getdirentries.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
 #ifdef EUNION
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #endif
@@ -48,8 +49,12 @@ long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
 
 	char buf[max_entry_count * LINUX_DIRENT64_MIN_SIZE];
 
-	if (basep)
-		*basep = 0;
+	if (basep) {
+		long long base = sys_lseek(fd, 0, LINUX_SEEK_CUR);
+		if (base < 0)
+			return base;
+		*basep = base;
+	}
 
 #ifdef EUNION
 	// E-UNION: merged listing (upper + lower template, whiteouts subtracted,
@@ -104,8 +109,12 @@ long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
 
 	char buf[max_entry_count * LINUX_DIRENT64_MIN_SIZE];
 
-	if (basep)
-		*basep = 0;
+	if (basep) {
+		long long base = sys_lseek(fd, 0, LINUX_SEEK_CUR);
+		if (base < 0)
+			return base;
+		*basep = base;
+	}
 
 #ifdef EUNION
 	ret = vchroot_getdents_merge(fd, buf, sizeof(buf));
@@ -134,7 +143,7 @@ long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
 
 		bsd->d_reclen = sizeof(struct bsd_dirent64) + slen + 1;
 		bsd->d_namlen = slen;
-		bsd->d_seekoff = 0;
+		bsd->d_seekoff = l64->d_off;
 
 		round_to_4(&bsd->d_reclen);
 

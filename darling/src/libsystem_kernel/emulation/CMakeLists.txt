@@ -465,11 +465,9 @@ if (NOT DARLING_GUEST_RECVSPIN STREQUAL "")
 	target_compile_definitions(emulation_dyld PRIVATE DARLING_GUEST_RECVSPIN=${DARLING_GUEST_RECVSPIN})
 endif()
 
-# E-UNION (dar-test-infra-sp5.8.4.4): union-by-path-translation in vchroot.
-# OFF by default -> the emulation builds byte-identical to baseline. When ON,
-# define EUNION (activates the #ifdef EUNION code) and EUNION_LIBEXEC_PATH (the
-# shared read-only template, == darlingserver's LIBEXEC_PATH).
-option(DARLING_EUNION "Enable E-UNION union-in-vchroot prefix assembly (experimental)" OFF)
+# Use the same production union capability as the launcher and server.
+# Both dyld and libsystem_kernel contain syscall emulation and must agree.
+option(DARLING_EUNION "Enable rootless union-in-vchroot prefix assembly" ON)
 if (DARLING_EUNION)
 	target_compile_definitions(emulation PRIVATE
 		EUNION EUNION_LIBEXEC_PATH="${CMAKE_INSTALL_PREFIX}/libexec/darling")

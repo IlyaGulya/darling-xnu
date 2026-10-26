@@ -54,6 +54,9 @@ int vchroot_getdents_merge(int fd, char* out, int cap);
 void vchroot_dir_closed(int fd);
 void vchroot_dir_rewind(int fd);
 int vchroot_dir_dup(int oldfd, int newfd);
+// Handle a seek in an existing merged stream. Returns 1 with a Linux result,
+// or 0 when the descriptor has no merged stream and needs the host syscall.
+int vchroot_dir_seek(int fd, long long offset, int whence, long long* result);
 // Thin policy helpers the syscall-emulation sites call (see vchroot_userspace.c):
 //   vchroot_prepare_write(guest) BEFORE a write/mutate (expand then hits upper);
 //   vchroot_post_unlink(guest)   AFTER a successful unlink/rmdir;
@@ -109,10 +112,10 @@ int vchroot_upper_guest_path(const char* guest, char* out, int cap);
 // BEFORE a create (mkdir/mknod/mkfifo/symlink): copy up the parent dir so the
 // new entry lands in the upper layer, and clear any whiteout at the new name.
 int vchroot_prepare_create(const char* guest);
-// Same policy as vchroot_prepare_create(), but also returns the host upper path
-// where the create syscall must run. This avoids resolving a lower namesake back
-// to the template after the parent has been prepared.
-int vchroot_prepare_create_path(const char* guest, char* out, int cap);
+// Return the writable host path for creation. Exclusive creation requires the
+// visible name to be absent before any mutation; nonexclusive creation copies
+// up an existing target. Both prepare the parent and clear a deleted name.
+int vchroot_prepare_create_path(const char* guest, char* out, int cap, int exclusive);
 int vchroot_post_unlink(const char* guest);
 int vchroot_pre_mkdir(const char* guest);
 #endif // EUNION
