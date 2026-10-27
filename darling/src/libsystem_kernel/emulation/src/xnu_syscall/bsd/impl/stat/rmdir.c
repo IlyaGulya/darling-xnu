@@ -15,56 +15,25 @@
 
 long sys_rmdir(const char* path)
 {
-	int ret;
-	struct vchroot_expand_args vc;
-
-	if (!path)
-		return -EFAULT;
-
-	vc.flags = 0;
-	vc.dfd = get_perthread_wd();
-
-	strcpy(vc.path, path);
-
+	if (!path) return -EFAULT;
+	struct vchroot_expand_args args = { .dfd = get_perthread_wd(), .flags = 0 };
+	if (strlen(path) >= sizeof(args.path)) return -ENAMETOOLONG;
+	strcpy(args.path, path);
 #ifdef EUNION
-	// E-UNION: a lower-only directory must be hidden with a whiteout, never
-	// rmdir'd out of the shared template. SKIP => already whited-out, done.
-	// PROCEED => the dir is in the upper layer; rmdir it, then whiteout if a
-	// template namesake remains. (See vchroot_prepare_unlink.)
-	char guest_path[4096];
-	int union_path = vchroot_canonical_guest_path(vc.dfd, path,
-		guest_path, sizeof(guest_path));
-	if (union_path < 0)
-		return errno_linux_to_bsd(union_path);
-	if (union_path == 0) {
-		int pol = vchroot_prepare_unlink(guest_path);
-		if (pol < 0)
-			return errno_linux_to_bsd(pol);
-		if (pol == VCHROOT_UNLINK_SKIP)
-			return 0;
-		vc.dfd = -100;
-		strcpy(vc.path, guest_path);
-	}
+	struct eunion_mutation mutation = {0};
+	enum eunion_effect effect;
+	int status = vchroot_mutation_plan(&mutation, &args, EUNION_INTENT_REMOVE_DIRECTORY);
+	if (status < 0) return errno_linux_to_bsd(status);
+	status = vchroot_mutation_prepare(&mutation, &args, &effect);
+	if (status < 0) return errno_linux_to_bsd(status);
+	long result = effect == EUNION_EFFECT_NATIVE_REQUIRED
+		? LINUX_SYSCALL(__NR_unlinkat, args.dfd, args.path, LINUX_AT_REMOVEDIR) : 0;
+	status = vchroot_mutation_finish(&mutation, result);
+	if (status < 0) return errno_linux_to_bsd(status);
+#else
+	int status = vchroot_expand(&args);
+	if (status < 0) return errno_linux_to_bsd(status);
+	long result = LINUX_SYSCALL(__NR_unlinkat, args.dfd, args.path, LINUX_AT_REMOVEDIR);
 #endif
-
-	ret = vchroot_expand(&vc);
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	ret = LINUX_SYSCALL(__NR_unlinkat, vc.dfd, vc.path, LINUX_AT_REMOVEDIR);
-
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-#ifdef EUNION
-	// the upper dir was removed; if the lower template still has it, whiteout so
-	// the merged view keeps it deleted instead of resurrecting the template dir.
-	if (union_path == 0) {
-		int post = vchroot_post_unlink(guest_path);
-		if (post < 0)
-			return errno_linux_to_bsd(post);
-	}
-#endif
-
-	return 0;
+	return result < 0 ? errno_linux_to_bsd(result) : result;
 }

@@ -27,97 +27,131 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args);
 
 #ifdef EUNION
 // E-UNION: writable-upper / read-only-lower union by path translation.
-// Copy-up / whiteout / opaque / merged-readdir primitives.
-int vchroot_copyup(const char* guest);
-// Recursive copy-up of a guest subtree (node + ALL descendants). Use for rename
-// of a lower-only directory, where the lazy dir-merge no longer applies after
-// the host moves the upper dir and whiteouts the source.
-int vchroot_copyup_tree(const char* guest);
-int vchroot_whiteout(const char* guest);
-int vchroot_unwhiteout(const char* guest);
-int vchroot_set_opaque(const char* guest);
-// AFTER a successful mkdir over a name that shadows a LOWER directory: mark the
-// new upper dir opaque so the stale lower children are not re-merged (delete-
-// recreate of a populated dir must not resurrect its old contents). No-op when
-// the name has no lower directory namesake. Call from the mkdir site after the
-// host mkdir returns success.
-int vchroot_post_mkdir(const char* guest);
+enum eunion_intent {
+	EUNION_INTENT_CONTENT_WRITE, EUNION_INTENT_METADATA_WRITE,
+	EUNION_INTENT_CREATE, EUNION_INTENT_CREATE_EXCLUSIVE,
+	EUNION_INTENT_REMOVE_FILE, EUNION_INTENT_REMOVE_DIRECTORY,
+	EUNION_INTENT_LINK_SOURCE, EUNION_INTENT_LINK_DESTINATION,
+	EUNION_INTENT_RENAME_SOURCE, EUNION_INTENT_RENAME_DESTINATION,
+	EUNION_INTENT_READ_OPEN,
+};
+enum eunion_visibility {
+	EUNION_ABSENT, EUNION_WHITEOUT, EUNION_LOWER_FILE, EUNION_LOWER_DIRECTORY,
+	EUNION_UPPER_FILE, EUNION_UPPER_DIRECTORY, EUNION_MERGED_DIRECTORY,
+	EUNION_OPAQUE_DIRECTORY, EUNION_HOST, EUNION_UNRESOLVED,
+};
+enum eunion_action {
+	EUNION_ACTION_REJECT, EUNION_ACTION_HOST, EUNION_ACTION_COPYUP,
+	EUNION_ACTION_CREATE, EUNION_ACTION_WHITEOUT, EUNION_ACTION_REMOVE,
+	EUNION_ACTION_RENAME, EUNION_ACTION_UPPER, EUNION_ACTION_NOOP,
+	EUNION_ACTION_READ_RESOLVE, EUNION_ACTION_READ_LOWER, EUNION_ACTION_READ_UPPER,
+};
+enum eunion_phase {
+	EUNION_PHASE_INVALID, EUNION_PHASE_PLANNED, EUNION_PHASE_PREPARED,
+	EUNION_PHASE_COMMITTED, EUNION_PHASE_ABORTED,
+};
+enum eunion_effect { EUNION_EFFECT_NATIVE_REQUIRED, EUNION_EFFECT_COMPLETE };
+enum eunion_namespace_mode {
+	EUNION_NAMESPACE_NONE = 0, EUNION_NAMESPACE_SHARED = 1,
+	EUNION_NAMESPACE_EXCLUSIVE = 2,
+};
+enum {
+	EUNION_MUTATION_DIRECTORY = 1u,
+	EUNION_MUTATION_OPEN_NOFOLLOW = 2u,
+	EUNION_MUTATION_OPEN_DIRECTORY = 4u,
+	EUNION_MUTATION_PINNED_PATH = 8u, /* output: follow args' procfs inode authority */
+	EUNION_MUTATION_OPEN = 16u, /* native open owns access-mode validation */
+	EUNION_MUTATION_RELATIVE = 32u, /* output: caller supplied a relative spelling */
+	EUNION_MUTATION_BIND = 64u, /* hold namespace execution authority through bind */
+	EUNION_MUTATION_TRAILING_SLASH = 128u, /* output: retain native leaf type requirement */
+};
+/* Zero-initialize before plan; input flags may be supplied first. prepare/finish
+ * own all retained native descriptors, including failed preparation. READ_OPEN
+ * defers resolution until SH admission and may return only an explicit readonly
+ * lower route. Other managed native effects name upper authority. target_fd
+ * serves fd effects; pin_fd may also retain a nofollow symlink without enabling
+ * PINNED_PATH. Every successful prepare requires exactly one finish, including
+ * COMPLETE; OPEN finish registers the native fd before releasing admission. */
+struct eunion_mutation {
+	enum eunion_intent intent;
+	enum eunion_visibility visibility;
+	enum eunion_action action;
+	enum eunion_phase phase;
+	enum eunion_namespace_mode lock_mode;
+	unsigned long long saved_signals;
+	int signals_held;
+	unsigned int flags;
+	int parent_fd, target_fd, work_fd, pin_fd, lock_fd;
+	int managed, lower_present, marker_staged, original_staged;
+	unsigned int mode;
+	unsigned long long device, inode;
+	unsigned long long namespace_device, namespace_inode;
+	int created_upper;
+	unsigned long long published_device, published_inode;
+	struct eunion_mutation* peer; /* counterpart borrowed through paired finish */
+	char guest[4096]; /* canonical guest name, or canonical native name for HOST */
+	char leaf[256];
+	char stage[96];
+};
+int vchroot_mutation_plan(struct eunion_mutation*, struct vchroot_expand_args*,
+	enum eunion_intent);
+int vchroot_mutation_prepare(struct eunion_mutation*, struct vchroot_expand_args*,
+	enum eunion_effect*);
+int vchroot_mutation_finish(struct eunion_mutation*, long native_result);
+int vchroot_mutation_bind_path(struct eunion_mutation*,
+	struct vchroot_expand_args*, char* output, int capacity);
+struct eunion_fork_scope {
+	int capability;
+	unsigned long long saved_signals;
+	int signals_held, locks_held;
+};
+int vchroot_namespace_prefork_prepare(struct eunion_fork_scope*);
+void vchroot_namespace_postfork_unlock(struct eunion_fork_scope*, int child);
+void vchroot_namespace_postfork_release(struct eunion_fork_scope*);
+enum eunion_binding_state {
+	EUNION_BINDING_CLOSED, EUNION_BINDING_LOWER_BOUND,
+	EUNION_BINDING_UPPER_BOUND, EUNION_BINDING_DETACHED,
+};
+struct eunion_directory;
+struct eunion_directory_alias;
+struct eunion_fd_mutation {
+	enum eunion_phase phase;
+	int original_fd, effect_fd, binding, owns_effect, backup_fd, namespace_fd;
+	unsigned long long saved_signals;
+	int signals_held, directory_pin;
+	unsigned long long effect_device, effect_inode;
+	struct eunion_directory* directory;
+	struct eunion_mutation path;
+};
+int vchroot_fd_mutation_prepare(struct eunion_fd_mutation*, int,
+	enum eunion_intent, int*);
+int vchroot_fd_mutation_finish(struct eunion_fd_mutation*, long native_result);
+int vchroot_fd_opened(int fd);
+/* Reserve both registries before native duplication. target_fd == -1 means an
+ * allocated destination (dup/F_DUPFD); successful finish cannot fail bookkeeping. */
+struct eunion_fd_duplicate {
+	enum eunion_phase phase;
+	int source_fd, target_fd, source_alias, target_alias;
+	int source_adopted, directory_adopted;
+	struct eunion_directory_alias *source_directory, *target_directory;
+	unsigned long long saved_signals;
+	int signals_held;
+};
+int vchroot_fd_duplicate_prepare(struct eunion_fd_duplicate*, int source_fd, int target_fd);
+void vchroot_fd_duplicate_finish(struct eunion_fd_duplicate*, long native_result);
+/* Execute native close and registry removal under one ordered authority. */
+int vchroot_fd_close(int fd);
 // Marker-namespace isolation: 1 if `name` is in the reserved `user.union.*`
 // overlay-private namespace. The xattr syscall sites use this to reject guest
 // attempts to forge a marker (setxattr/removexattr -> EPERM) and to hide markers
 // from the guest (getxattr -> ENOATTR, listxattr -> filtered out).
 int vchroot_xattr_is_marker(const char* name);
-int vchroot_readdir_merge(const char* guest, char* out, int cap);
-// Paged merged getdents for getdirentries (per-fd state); vchroot_dir_closed
-// MUST be called from close()/closedir() so the per-fd state is freed.
+// Same-process aliases share a cursor through atomic native descriptor transitions.
+// A quiescent fork inherits a private snapshot, not a cross-process cursor.
 int vchroot_getdents_merge(int fd, char* out, int cap);
-void vchroot_dir_closed(int fd);
-void vchroot_dir_rewind(int fd);
-int vchroot_dir_dup(int oldfd, int newfd);
 // Handle a seek in an existing merged stream. Returns 1 with a Linux result,
 // or 0 when the descriptor has no merged stream and needs the host syscall.
 int vchroot_dir_seek(int fd, long long offset, int whence, long long* result);
-// Thin policy helpers the syscall-emulation sites call (see vchroot_userspace.c):
-//   vchroot_prepare_write(guest) BEFORE a write/mutate (expand then hits upper);
-//   vchroot_post_unlink(guest)   AFTER a successful unlink/rmdir;
-//   vchroot_pre_mkdir(guest)     BEFORE re-creating a possibly-deleted name.
-int vchroot_prepare_write(const char* guest);
-// Resolve with args->flags (including final-symlink follow), require an existing
-// target, and copy that canonical node up. Returns a concrete writable host
-// path in args, or a negative Linux errno. The caller must not follow the final
-// host symlink again: use AT_SYMLINK_NOFOLLOW for ownership changes.
-int vchroot_expand_for_meta_write(struct vchroot_expand_args* args);
-// Convert an absolute or dirfd-relative syscall path into a canonical absolute
-// guest path. Returns 0 for a path inside the union, 1 for an unmanaged path,
-// or a negative Linux errno. The caller owns `out`.
-int vchroot_canonical_guest_path(int dfd, const char* path, char* out, int cap);
-// Create-path variant: like vchroot_canonical_guest_path(), but permits a
-// missing or whiteouted leaf so create/recreate operations can remove the
-// marker and publish the new upper object.
-int vchroot_canonical_guest_create_path(int dfd, const char* path, char* out, int cap);
-// *at() variant: resolve a dirfd-relative target to a guest-absolute path via
-// the dirfd, then prepare_write. For openat/mkdirat/etc. with a relative path.
-int vchroot_prepare_write_at(int dfd, const char* rel);
-// fd variant for metadata ops (fchmod/futimes/fsetxattr) on a possibly-lower fd:
-// recovers the fd's guest path, copies it up, returns the guest path in `out`
-// (len > 0) so the caller can re-open the upper copy. 0 = not union-managed.
-int vchroot_prepare_write_fd(int fd, char* out, int cap);
-// High-level fd-metadata helper: copy up a lower fd's object and return a FRESH
-// fd on the upper copy. Caller closes it iff it differs from the original fd.
-// Upper/unmanaged fds retain their original inode (including unlinked upper
-// objects). Invalid/unmappable/stale lower descriptors fail closed with a
-// negative Linux errno. Used by fchmod/fchown/fchmod_extended/futimes/
-// fsetxattr/fremovexattr.
-int vchroot_fd_for_meta_write(int fd);
-// High-level helper for CONTENT-mutating fd ops (ftruncate): like
-// vchroot_fd_for_meta_write but the returned fd is opened O_RDWR (ftruncate needs
-// a writable fd; an O_RDONLY fd yields EINVAL). Returns the original fd if
-// unmanaged, or a negative errno.
-int vchroot_fd_for_content_write(int fd);
-// BEFORE unlink/rmdir: decide policy and tell the caller whether to run the host
-// delete. The lower template is shared+live (not RO), so a lower-only name must
-// be hidden with a whiteout, never deleted on disk.
-#define VCHROOT_UNLINK_PROCEED 0  // caller runs the host delete
-#define VCHROOT_UNLINK_SKIP    1  // caller must NOT delete (whiteout already set)
-int vchroot_prepare_unlink(const char* guest);
-// BEFORE a rename destination is committed: copy up the dest's parent dir and
-// whiteout a lower-only dest namesake, so the host rename lands in the upper
-// layer and never moves into / overwrites the shared template.
-int vchroot_prepare_rename_dest(const char* guest);
-// Return the concrete writable host path for a managed guest path. This is used
-// after a mutation transaction has prepared an upper destination (for example,
-// a rename over a lower-only name that now carries a whiteout). Returns zero for
-// a managed path, one for an unmanaged path, or a negative Linux errno.
-int vchroot_upper_guest_path(const char* guest, char* out, int cap);
-// BEFORE a create (mkdir/mknod/mkfifo/symlink): copy up the parent dir so the
-// new entry lands in the upper layer, and clear any whiteout at the new name.
-int vchroot_prepare_create(const char* guest);
-// Return the writable host path for creation. Exclusive creation requires the
-// visible name to be absent before any mutation; nonexclusive creation copies
-// up an existing target. Both prepare the parent and clear a deleted name.
-int vchroot_prepare_create_path(const char* guest, char* out, int cap, int exclusive);
-int vchroot_post_unlink(const char* guest);
-int vchroot_pre_mkdir(const char* guest);
 #endif // EUNION
 
 #endif // _VCHROOT_EXPAND_H

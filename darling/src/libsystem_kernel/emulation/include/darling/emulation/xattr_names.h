@@ -21,8 +21,33 @@
 
 #include <stddef.h>
 #include <string.h>
+#include <sys/errno.h>
+#include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/xattr/getxattr.h>
 
 #define XATTR_LINUX_NAME_MAX 512
+
+/* Attribute absence is ENOATTR on Darwin, not its distinct STREAMS ENODATA.
+ * Use only for native xattr results (including results carried through finish),
+ * never for namespace planning/preparation errors. */
+static inline long xattr_native_result(long result)
+{
+	if (result == -LINUX_ENODATA)
+		return -ENOATTR;
+	return result < 0 ? errno_linux_to_bsd((int)result) : result;
+}
+
+
+/* Linux CREATE/REPLACE are 1/2, rather than Darwin's 2/4. */
+static inline int xattr_linux_set_flags(int options)
+{
+	if ((options & ~(XATTR_GUEST_NOFOLLOW | XATTR_GUEST_CREATE | XATTR_GUEST_REPLACE)) ||
+		(options & (XATTR_GUEST_CREATE | XATTR_GUEST_REPLACE)) ==
+			(XATTR_GUEST_CREATE | XATTR_GUEST_REPLACE))
+		return -1;
+	return (options & (XATTR_GUEST_CREATE | XATTR_GUEST_REPLACE)) >> 1;
+}
 
 static inline int xattr_linux_name(const char *name, char *buf, size_t size)
 {
@@ -69,6 +94,38 @@ static inline int xattr_guest_name(const char *linux_name, char *buf, size_t siz
 		return 1;
 	strcpy(buf, out);
 	return 0;
+}
+
+/*
+ * Compact a native listing, or measure the exact guest listing for size == 0.
+ * The native input may alias output. Return -1 for insufficient output and -2
+ * for malformed native data; callers translate these to their errno domain.
+ */
+static inline long xattr_guest_list(char* native, size_t length, char* output, size_t size)
+{
+	size_t in = 0, out = 0;
+	int short_buffer = 0;
+	while (in < length)
+	{
+		const char* end = memchr(native + in, '\0', length - in);
+		char guest[XATTR_LINUX_NAME_MAX];
+		if (!end)
+			return -2;
+		if (xattr_guest_name(native + in, guest, sizeof(guest)) == 0)
+		{
+			size_t count = strlen(guest) + 1;
+			if (size != 0)
+			{
+				if (out > size || count > size - out)
+					short_buffer = 1;
+				else if (!short_buffer)
+					memmove(output + out, guest, count);
+			}
+			out += count;
+		}
+		in = (size_t)(end - native) + 1;
+	}
+	return short_buffer ? -1 : (long)out;
 }
 
 #endif

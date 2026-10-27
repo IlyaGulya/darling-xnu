@@ -1,7 +1,9 @@
 
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
+#include <darling/emulation/conversion/common_at.h>
 #ifdef EUNION
 #include <linux_premigration/eunion_resolver.h>
+#include <darling/emulation/common/signal_atomic.h>
 #endif
 #ifdef TEST
 #	include <unistd.h>
@@ -15,9 +17,11 @@
 #	include <errno.h>
 #	include <dirent.h>
 #	include <fcntl.h>
+#	include <darling/emulation/conversion/errno.h>
 #	include <stdint.h>
 #	include <sys/mman.h>
 
+#	undef LINUX_SYSCALL
 #	define LINUX_SYSCALL(...) ({ int __rv = syscall(__VA_ARGS__); if (__rv == -1) __rv = -errno; __rv; })
 #	define LINUX_ENOENT ENOENT
 #	define LINUX_EEXIST EEXIST
@@ -32,12 +36,11 @@
 #	define LINUX_S_IFMT S_IFMT
 #	define LINUX_S_IFLNK S_IFLNK
 
-#	define LINUX_AT_FDCWD AT_FDCWD
 #	define LINUX_O_RDONLY O_RDONLY
 #	define LINUX_O_WRONLY O_WRONLY
 
-#	define __simple_sprintf sprintf
-#	define __simple_snprintf snprintf
+int __simple_sprintf(char*, const char*, ...) __attribute__((format(printf, 2, 3)));
+int __simple_snprintf(char*, size_t, const char*, ...) __attribute__((format(printf, 3, 4)));
 #	define linux_dirent64 dirent
 typedef struct stat stat_t;
 #else
@@ -57,7 +60,6 @@ typedef struct stat stat_t;
 #	include <darling/emulation/conversion/mman/duct_mman.h>
 #	include <darling/emulation/conversion/stat/common.h>
 #	include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
-#	include <darling/emulation/conversion/common_at.h>
 #	include <string.h>
 
 #include <darlingserver/rpc.h>
@@ -79,7 +81,44 @@ static char prefix_path[4096] = {0}; // MUST NOT end with '/'
 static int prefix_path_len = -1;
 
 #include <darlingserver/rpc-supplement.h>
+#ifndef TEST
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#endif
+
+#ifdef EUNION
+/* The loader owns reserved native numbers across dyld and libsystem_kernel.
+ * Ownership transfers only on successful adoption. TEST has no guest loader;
+ * its raw native descriptors are not evidence of runtime guard coverage. */
+#ifdef TEST
+static int eunion_test_fail_retain_fd;
+#endif
+static int eunion_retain_fd(int fd, int inherit)
+{
+	if (fd < 0) return fd;
+#ifdef TEST
+	(void)inherit;
+	if (eunion_test_fail_retain_fd > 0) {
+		eunion_test_fail_retain_fd--;
+		LINUX_SYSCALL(__NR_close, fd);
+		return -EMFILE;
+	}
+	return fd;
+#else
+	int retained = __dserver_adopt_union_fd(fd, inherit ? 1u : 0u);
+	if (retained < 0) LINUX_SYSCALL(__NR_close, fd);
+	return retained;
+#endif
+}
+static int eunion_release_fd(int fd)
+{
+	if (fd < 0) return 0;
+#ifdef TEST
+	return LINUX_SYSCALL(__NR_close, fd);
+#else
+	return __dserver_release_union_fd(fd);
+#endif
+}
+#endif
 
 #ifndef TEST
 static void init_vchroot_path(void);
@@ -385,6 +424,47 @@ static int eunion_mkparents_upper(const char* guest)
 	return 0;
 }
 
+#ifndef LINUX_ERANGE
+#define LINUX_ERANGE 34
+#endif
+#ifndef LINUX_ENOSYS
+#define LINUX_ENOSYS 38
+#endif
+#ifndef LINUX_O_NOFOLLOW
+#define LINUX_O_NOFOLLOW 0400000
+#endif
+#ifndef LINUX_O_PATH
+#define LINUX_O_PATH 010000000
+#endif
+#ifndef LINUX_AT_REMOVEDIR
+#define LINUX_AT_REMOVEDIR 0x200
+#endif
+
+// Copy-up buffers use native mappings, not the guest allocator. Small native
+// xattr lists and values stay on the stack; mappings are only the overflow path.
+static int eunion_copy_buffer_map(size_t size, char** buffer)
+{
+#ifdef TEST
+	void* mapping = mmap(0, size, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mapping == MAP_FAILED)
+		return -errno;
+#else
+#ifdef __NR_mmap2
+	const int mmap_call = __NR_mmap2;
+#else
+	const int mmap_call = __NR_mmap;
+#endif
+	void* mapping = (void*)LINUX_SYSCALL(mmap_call, 0, size,
+		LINUX_PROT_READ | LINUX_PROT_WRITE,
+		LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+	if ((unsigned long)mapping > (unsigned long)-4096)
+		return (int)(long)mapping;
+#endif
+	*buffer = mapping;
+	return 0;
+}
+
 // Copy extended attributes from src fd to dst fd on copy-up (user.* carry app
 // metadata). We DROP security.capability: a file capability is setuid-equivalent,
 // and a copy-up must not smuggle privilege into the writable prefix (overlay's
@@ -395,45 +475,70 @@ static int eunion_mkparents_upper(const char* guest)
 static int eunion_copy_xattrs(int sfd, int dfd)
 {
 #if defined(__NR_flistxattr) && defined(__NR_fgetxattr) && defined(__NR_fsetxattr)
-	char names[4096];
-	int ln = LINUX_SYSCALL(__NR_flistxattr, sfd, names, sizeof(names));
-	if (ln <= 0)
-		return ln < 0 ? ln : 0;
-	char val[1024];
-	int off = 0;
-	while (off < ln)
+	char names_scratch[4096], value_scratch[1024];
+	char* names = names_scratch;
+	char* value = value_scratch;
+	size_t names_size = sizeof(names_scratch), value_size = sizeof(value_scratch);
+	int rv = 0;
+	int ln = LINUX_SYSCALL(__NR_flistxattr, sfd, names, names_size);
+	if (ln == -LINUX_ERANGE)
+	{
+		ln = LINUX_SYSCALL(__NR_flistxattr, sfd, 0, 0);
+		if (ln < 0) { rv = ln; goto done; }
+		if ((size_t)ln > names_size)
+		{
+			names_size = (size_t)ln;
+			rv = eunion_copy_buffer_map(names_size, &names);
+			if (rv < 0) goto done;
+		}
+		ln = LINUX_SYSCALL(__NR_flistxattr, sfd, names, names_size);
+	}
+	if (ln < 0) { rv = ln; goto done; }
+	for (int off = 0; off < ln;)
 	{
 		const char* name = names + off;
-		int nlen = (int)strlen(name);
-		if (nlen == 0) { off++; continue; }
+		int nlen = 0;
+		while (off + nlen < ln && name[nlen])
+			nlen++;
+		if (off + nlen == ln) { rv = -LINUX_EIO; goto done; }
 		off += nlen + 1;
-		// Drop security.capability: a file capability is setuid-equivalent, so a
-		// copy-up must not carry it into the writable prefix (matches the setid
-		// strip above; overlay/gVisor clear it on data copy-up).
-		if (strcmp(name, "security.capability") == 0)
+		if (!nlen || strcmp(name, "security.capability") == 0)
 			continue;
-		int vn = LINUX_SYSCALL(__NR_fgetxattr, sfd, name, val, sizeof(val));
-		if (vn < 0)
-			return vn;
-		int wr = LINUX_SYSCALL(__NR_fsetxattr, dfd, name, val, vn, 0);
-		if (wr < 0)
-			return wr;
+		int vn = LINUX_SYSCALL(__NR_fgetxattr, sfd, name, value, value_size);
+		if (vn == -LINUX_ERANGE)
+		{
+			vn = LINUX_SYSCALL(__NR_fgetxattr, sfd, name, 0, 0);
+			if (vn < 0) { rv = vn; goto done; }
+			if ((size_t)vn > value_size)
+			{
+				char* larger;
+				rv = eunion_copy_buffer_map((size_t)vn, &larger);
+				if (rv < 0) goto done;
+				if (value != value_scratch)
+					LINUX_SYSCALL(__NR_munmap, value, value_size);
+				value = larger;
+				value_size = (size_t)vn;
+			}
+			vn = LINUX_SYSCALL(__NR_fgetxattr, sfd, name, value, value_size);
+		}
+		if (vn < 0) { rv = vn; goto done; }
+		rv = LINUX_SYSCALL(__NR_fsetxattr, dfd, name, value, vn, 0);
+		if (rv < 0) goto done;
 	}
-	return 0;
+done:
+	if (value != value_scratch)
+		LINUX_SYSCALL(__NR_munmap, value, value_size);
+	if (names != names_scratch)
+		LINUX_SYSCALL(__NR_munmap, names, names_size);
+	return rv;
 #else
 	(void)sfd; (void)dfd;
-	return 0;
+	return -LINUX_ENOSYS;
 #endif
 }
 
-// Atomic copy of a regular file from `src_host` to upper `dst_host`. Copies via
-// UPPER/.union-work/<unique> + rename so a concurrent reader never sees a partial
-// file. A rename/EEXIST race == someone else won == ok. Preserves permission bits
-// and xattrs but STRIPS setuid/setgid (a copy-up must never publish a setid
-// binary into the writable prefix -- overlay/gVisor clear setid on data copy).
-// mtime (seconds + nanoseconds) accessor: the host struct stat (TEST) exposes
-// st_mtim.tv_sec/tv_nsec while the kernel linux_stat exposes flat st_mtime/
-// st_mtime_nsec. Normalize to a {sec,nsec} pair so copy-up can re-stamp it.
+// Copy-up snapshots timestamps from the same opened inode as data and xattrs.
+// The host stat (TEST) exposes timespecs; the Linux ABI exposes flat fields.
 static void eunion_stat_mtime(const stat_t* st, long* sec, long* nsec)
 {
 #ifdef TEST
@@ -456,205 +561,318 @@ static void eunion_stat_atime(const stat_t* st, long* sec, long* nsec)
 #endif
 }
 
-static int eunion_copy_regular(const char* src_host, const char* dst_host, const stat_t* src_st)
+enum eunion_copy_state
 {
-	unsigned int mode = (unsigned int) src_st->st_mode;
-	int sfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, src_host, LINUX_O_RDONLY, 0);
-	if (sfd < 0)
-		return sfd;
+	EUNION_COPY_PREPARED,
+	EUNION_COPY_STAGED,
+	EUNION_COPY_PUBLISHED,
+	EUNION_COPY_WINNER,
+	EUNION_COPY_ABORTED,
+};
 
-	// staging path in the upper work dir
+struct eunion_copy_stage
+{
+	enum eunion_copy_state state;
+	int directory;
+	char path[4096];
+};
+
+static int eunion_copy_stage_prepare(struct eunion_copy_stage* stage, int directory)
+{
+	stage->state = EUNION_COPY_PREPARED;
+	stage->directory = directory;
 	char work[4096];
-	if (__simple_snprintf(work, sizeof(work), "%s/.union-work", prefix_path) < 0 ||
-		(int)strlen(work) >= (int)sizeof(work))
-	{
-		LINUX_SYSCALL(__NR_close, sfd);
+	int n = __simple_snprintf(work, sizeof(work), "%s/.union-work", prefix_path);
+	if (n < 0 || n >= (int)sizeof(work))
 		return -LINUX_ENAMETOOLONG;
-	}
-	eunion_mkdir(work, 0700); // best-effort; EEXIST ok
-
-	char tmp[4096];
+	int rv = eunion_mkdir(work, 0700);
+	if (rv < 0 && rv != -LINUX_EEXIST)
+		return rv;
 	static unsigned long seq = 0;
-	int tid = (int)LINUX_SYSCALL(__NR_gettid);
-	if (__simple_snprintf(tmp, sizeof(tmp), "%s/.union-work/cu.%d.%lu", prefix_path,
-		tid, (unsigned long)(seq++)) < 0 || (int)strlen(tmp) >= (int)sizeof(tmp))
-	{
-		LINUX_SYSCALL(__NR_close, sfd);
+	int tid = LINUX_SYSCALL(__NR_gettid);
+	if (tid < 0)
+		return tid;
+	unsigned long serial = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+	n = __simple_snprintf(stage->path, sizeof(stage->path),
+		"%s/cu.%d.%lu", work, tid, serial);
+	if (n < 0 || n >= (int)sizeof(stage->path))
 		return -LINUX_ENAMETOOLONG;
-	}
+	return 0;
+}
 
-	// strip setid: create with permission bits only (mode & 0777), never 07777.
-	int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, tmp,
-		LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL, mode & 0777);
-	if (dfd < 0)
+static int eunion_copy_stage_abort(struct eunion_copy_stage* stage, int error)
+{
+	if (stage->state == EUNION_COPY_STAGED || stage->state == EUNION_COPY_WINNER)
 	{
-		LINUX_SYSCALL(__NR_close, sfd);
-		return dfd;
+		int cleanup = LINUX_SYSCALL(__NR_unlinkat, LINUX_AT_FDCWD,
+			stage->path, stage->directory ? LINUX_AT_REMOVEDIR : 0);
+		if (cleanup < 0 && error == 0)
+			error = cleanup;
 	}
+	stage->state = EUNION_COPY_ABORTED;
+	return error;
+}
 
+static int eunion_copy_stage_publish(struct eunion_copy_stage* stage, const char* destination)
+{
+	if (stage->state != EUNION_COPY_STAGED)
+		return -LINUX_EINVAL;
+#ifdef TEST
+	// Deterministic scheduler seam; absent entirely from shipping code.
+	extern void (*eunion_test_before_publish)(const char* destination);
+	if (eunion_test_before_publish)
+		eunion_test_before_publish(destination);
+#endif
+	// Linux RENAME_NOREPLACE: only the actual EEXIST result is a concurrent
+	// winner. Never turn an unrelated publication error into apparent success.
+	enum { EUNION_RENAME_NOREPLACE = 1 };
+	int rv = LINUX_SYSCALL(__NR_renameat2, LINUX_AT_FDCWD, stage->path,
+		LINUX_AT_FDCWD, destination, EUNION_RENAME_NOREPLACE);
+	if (rv == 0)
+	{
+		stage->state = EUNION_COPY_PUBLISHED;
+		return 0;
+	}
+	if (rv == -LINUX_EEXIST)
+	{
+		stage->state = EUNION_COPY_WINNER;
+		int cleanup = LINUX_SYSCALL(__NR_unlinkat, LINUX_AT_FDCWD,
+			stage->path, stage->directory ? LINUX_AT_REMOVEDIR : 0);
+		if (cleanup == 0)
+			return 0;
+		stage->state = EUNION_COPY_ABORTED;
+		return cleanup;
+	}
+	return eunion_copy_stage_abort(stage, rv);
+}
+
+static int eunion_copy_times(int fd, const char* path, int flags, const stat_t* source)
+{
+#if defined(__NR_utimensat)
+	struct { long tv_sec; long tv_nsec; } ts[2];
+	eunion_stat_atime(source, &ts[0].tv_sec, &ts[0].tv_nsec);
+	eunion_stat_mtime(source, &ts[1].tv_sec, &ts[1].tv_nsec);
+	return LINUX_SYSCALL(__NR_utimensat, fd, path, ts, flags);
+#else
+	(void)fd; (void)path; (void)flags; (void)source;
+	return -LINUX_ENOSYS;
+#endif
+}
+
+static int eunion_copy_metadata(int sfd, int dfd, const stat_t* source, unsigned int mode)
+{
+	int rv;
+	// Retain the unprivileged ownership policy: foreign ownership may be
+	// refused with EPERM. Other native failures are not successful copy-up.
+#if defined(__NR_fchown32)
+	rv = LINUX_SYSCALL(__NR_fchown32, dfd, source->st_uid, source->st_gid);
+#elif defined(__NR_fchown)
+	rv = LINUX_SYSCALL(__NR_fchown, dfd, source->st_uid, source->st_gid);
+#else
+	rv = -LINUX_ENOSYS;
+#endif
+	if (rv < 0 && rv != -LINUX_EPERM)
+		return rv;
+	// chown can clear setid; set the final mode afterwards. Regular copies
+	// always strip setid, and all chmod failures abort before publication.
+	rv = LINUX_SYSCALL(__NR_fchmod, dfd, mode);
+	if (rv < 0)
+		return rv;
+#ifdef TEST
+	if (eunion_test_fail_xattr > 0)
+	{
+		eunion_test_fail_xattr--;
+		return -LINUX_EIO;
+	}
+#endif
+	rv = eunion_copy_xattrs(sfd, dfd);
+	if (rv < 0)
+		return rv;
+	return eunion_copy_times(dfd, (const char*)0, 0, source);
+}
+
+// The caller owns sfd, already opened through the pinned lower inode. No
+// pathname is reopened here: data, metadata and xattrs share that identity.
+static int eunion_copy_regular_owned(int sfd, const char* dst_host, const stat_t* src_st,
+	int* published)
+{
+	if (published)
+		*published = 0;
+	struct eunion_copy_stage stage;
+	int rv = eunion_copy_stage_prepare(&stage, 0);
+	if (rv < 0)
+		return rv;
+	int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, stage.path,
+		LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC, 0600);
+	if (dfd < 0)
+		return eunion_copy_stage_abort(&stage, dfd);
+	stage.state = EUNION_COPY_STAGED;
+	dfd = eunion_retain_fd(dfd, 0);
+	if (dfd < 0)
+		return eunion_copy_stage_abort(&stage, dfd);
 	char buf[65536];
-	int rv = 0;
 	for (;;)
 	{
 		int n = LINUX_SYSCALL(__NR_read, sfd, buf, sizeof(buf));
-		if (n < 0) { rv = n; break; }
+		if (n < 0) { rv = n; goto done; }
 		if (n == 0) break;
 		int off = 0;
 		while (off < n)
 		{
 			int w = LINUX_SYSCALL(__NR_write, dfd, buf + off, n - off);
-			if (w < 0) { rv = w; goto done; }
+			if (w <= 0) { rv = w < 0 ? w : -LINUX_EIO; goto done; }
 			off += w;
 		}
 	}
-	// Force the upper copy's mode to the permission bits with setid STRIPPED,
-	// independent of how the host honors the open() create mode. open(O_CREAT)
-	// does not reliably reproduce S_ISUID/S_ISGID across filesystems, so the
-	// `& 0777` create mode above is not a dependable defense on its own. An
-	// explicit fchmod makes the strip load-bearing and FS-independent: a copy-up
-	// must NEVER publish a setid binary into the writable prefix (overlay/gVisor
-	// clear setid on a data copy-up). (mode & 0777 == permission bits only.)
-	if (rv == 0)
-	{
-		// Preserve ownership BEFORE the mode strip: a chown can itself clear setid
-		// on some kernels, and our explicit fchmod(mode & 0777) below then re-asserts
-		// the stripped permission bits regardless. Best-effort -- an unprivileged
-		// translator cannot chown to a foreign uid/gid (EPERM); that is fine, the
-		// copy simply keeps the translator's own ownership, exactly like overlay's
-		// userxattr/unprivileged mode.
-#if defined(__NR_fchown)
-		LINUX_SYSCALL(__NR_fchown, dfd, (unsigned int) src_st->st_uid,
-			(unsigned int) src_st->st_gid);
-#endif
-		LINUX_SYSCALL(__NR_fchmod, dfd, mode & 0777);
-	}
-	// carry xattrs over before publishing (while both fds are open). NOTE:
-	// eunion_copy_xattrs deliberately drops security.capability so a file
-	// capability cannot survive a copy-up either (it is setuid-equivalent).
-	{
-		int xr;
-#ifdef TEST
-		if (eunion_test_fail_xattr > 0) {
-			eunion_test_fail_xattr--;
-			xr = -LINUX_EIO;
-		} else
-#endif
-			xr = eunion_copy_xattrs(sfd, dfd);
-		if (xr < 0) {
-			rv = xr;
-			goto done;
-		}
-	}
-	// Preserve mtime (overlay keeps the source mtime; resetting it to "now" breaks
-	// make/ninja/ccache staleness checks). atime is set to the source atime too;
-	// ctime cannot be set and will reflect the copy, which matches overlay. The
-	// kernel utimensat ABI takes a 2-element {sec,nsec} timespec array [atime,mtime].
-	if (rv == 0)
-	{
-		struct { long tv_sec; long tv_nsec; } ts[2];
-		long asec, ansec, msec, mnsec;
-		eunion_stat_atime(src_st, &asec, &ansec);
-		eunion_stat_mtime(src_st, &msec, &mnsec);
-		ts[0].tv_sec = asec; ts[0].tv_nsec = ansec;
-		ts[1].tv_sec = msec; ts[1].tv_nsec = mnsec; // mtime <- source mtime
-#if defined(__NR_utimensat)
-		LINUX_SYSCALL(__NR_utimensat, dfd, (const char*)0, ts, 0);
-#endif
-	}
+	rv = eunion_copy_metadata(sfd, dfd, src_st, src_st->st_mode & 0777);
 done:
-	LINUX_SYSCALL(__NR_close, sfd);
-	LINUX_SYSCALL(__NR_close, dfd);
-
-	if (rv < 0)
 	{
-		LINUX_SYSCALL(__NR_unlink, tmp);
-		return rv;
+		int close_result = eunion_release_fd(dfd);
+		if (rv == 0 && close_result < 0)
+			rv = close_result;
 	}
-
-	// publish atomically
-	#if defined(__NR_rename)
-		rv = LINUX_SYSCALL(__NR_rename, tmp, dst_host);
-	#else
-		rv = LINUX_SYSCALL(__NR_renameat, LINUX_AT_FDCWD, tmp, LINUX_AT_FDCWD, dst_host);
-	#endif
 	if (rv < 0)
-	{
-		// a racer may have created dst_host first; that is success
-		LINUX_SYSCALL(__NR_unlink, tmp);
-		stat_t st;
-		if (eunion_lstat(dst_host, &st) == 0)
-			return 0;
-		return rv;
-	}
-	return 0;
+		return eunion_copy_stage_abort(&stage, rv);
+	rv = eunion_copy_stage_publish(&stage, dst_host);
+	if (published && stage.state == EUNION_COPY_PUBLISHED)
+		*published = 1;
+	return rv;
+}
+
+static int eunion_copy_regular(int sfd, const char* dst_host, const stat_t* src_st)
+{
+	return eunion_copy_regular_owned(sfd, dst_host, src_st, 0);
 }
 
 // Copy up `guest` (a guest-absolute path) from the lower template into the
 // upper layer if it lives only in the lower layer. Returns 0 if the object is
 // (now) present in the upper layer, a negative Linux errno otherwise.
-int vchroot_copyup(const char* guest)
+static int eunion_copyup_owned(const char* guest, int* published)
 {
+	if (published)
+		*published = 0;
 	if (libexec_path_len <= 0 || prefix_path_len < 0)
 		return -LINUX_ENOENT;
 
 	char up[4096], lo[4096];
 	if (eunion_host_path(prefix_path, prefix_path_len, guest, up, sizeof(up)) < 0)
 		return -LINUX_ENAMETOOLONG;
-
-	stat_t ust;
-	if (eunion_lstat(up, &ust) == 0)
-		return 0; // already in upper layer
-
+	stat_t upper;
+	int rv = eunion_lstat(up, &upper);
+	if (rv == 0)
+		return 0;
+	if (rv != -LINUX_ENOENT)
+		return rv;
 	if (eunion_host_path(libexec_path, libexec_path_len, guest, lo, sizeof(lo)) < 0)
 		return -LINUX_ENAMETOOLONG;
 
-	stat_t lst;
-	if (eunion_lstat(lo, &lst) != 0)
-		return -LINUX_ENOENT; // absent in both layers
-
-	// materialize ancestor dirs in the upper layer
-	int r = eunion_mkparents_upper(guest);
-	if (r < 0)
-		return r;
-
-	unsigned int fmt = lst.st_mode & LINUX_S_IFMT;
-	if (fmt == LINUX_S_IFDIR)
+	// O_PATH pins the nofollow source before deciding its type. Reopening the
+	// procfs fd for data access cannot accidentally select a renamed replacement.
+	int source = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, lo,
+		LINUX_O_PATH | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC, 0);
+	if (source < 0)
+		return source;
+	source = eunion_retain_fd(source, 0);
+	if (source < 0)
+		return source;
+	stat_t lower;
+#ifdef __NR_fstat64
+	rv = LINUX_SYSCALL(__NR_fstat64, source, &lower);
+#else
+	rv = LINUX_SYSCALL(__NR_fstat, source, &lower);
+#endif
+	if (rv < 0)
+		goto close_source;
+	unsigned int fmt = lower.st_mode & LINUX_S_IFMT;
+	if (fmt != LINUX_S_IFDIR && fmt != LINUX_S_IFREG && fmt != LINUX_S_IFLNK)
 	{
-		// a lower-only directory: recreate (empty) in upper with same mode;
-		// merge of contents is handled lazily by the union resolver + readdir.
-		r = eunion_mkdir(up, lst.st_mode & 07777);
-		if (r < 0 && r != -LINUX_EEXIST)
-			return r;
-		return 0;
+		rv = -LINUX_EPERM;
+		goto close_source;
 	}
-	else if (fmt == LINUX_S_IFREG)
+	rv = eunion_mkparents_upper(guest);
+	if (rv < 0)
+		goto close_source;
+
+	if (fmt == LINUX_S_IFREG || fmt == LINUX_S_IFDIR)
 	{
-		return eunion_copy_regular(lo, up, &lst);
+		char pinned[64];
+		int n = __simple_snprintf(pinned, sizeof(pinned), "/proc/self/fd/%d", source);
+		if (n < 0 || n >= (int)sizeof(pinned))
+		{
+			rv = -LINUX_ENAMETOOLONG;
+			goto close_source;
+		}
+		int sfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, pinned,
+			LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+		if (sfd < 0) { rv = sfd; goto close_source; }
+		sfd = eunion_retain_fd(sfd, 0);
+		if (sfd < 0) { rv = sfd; goto close_source; }
+		if (fmt == LINUX_S_IFREG)
+			rv = eunion_copy_regular_owned(sfd, up, &lower, published);
+		else
+		{
+			// Directories remain lazy merges, but their own metadata must be
+			// complete before a directory becomes visible in the upper layer.
+			struct eunion_copy_stage stage;
+			rv = eunion_copy_stage_prepare(&stage, 1);
+			if (rv == 0)
+			{
+				rv = eunion_mkdir(stage.path, 0700);
+				if (rv == 0)
+				{
+					stage.state = EUNION_COPY_STAGED;
+					int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD,
+						stage.path, LINUX_O_RDONLY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC, 0);
+					dfd = eunion_retain_fd(dfd, 0);
+					if (dfd < 0)
+						rv = dfd;
+					else
+					{
+						rv = eunion_copy_metadata(sfd, dfd, &lower, lower.st_mode & 07777);
+						int close_result = eunion_release_fd(dfd);
+						if (rv == 0 && close_result < 0)
+							rv = close_result;
+					}
+				}
+				rv = rv < 0 ? eunion_copy_stage_abort(&stage, rv) :
+					eunion_copy_stage_publish(&stage, up);
+				if (published && stage.state == EUNION_COPY_PUBLISHED)
+					*published = 1;
+			}
+		}
+		eunion_release_fd(sfd);
 	}
-	else if (fmt == LINUX_S_IFLNK)
+	else
 	{
 		char link[4096];
-		#if defined(__NR_readlink)
-			int n = LINUX_SYSCALL(__NR_readlink, lo, link, sizeof(link) - 1);
-		#else
-			int n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, lo, link, sizeof(link) - 1);
-		#endif
-		if (n < 0)
-			return n;
+		int n = LINUX_SYSCALL(__NR_readlinkat, source, "", link, sizeof(link));
+		if (n < 0) { rv = n; goto close_source; }
+		if (n >= (int)sizeof(link)) { rv = -LINUX_ENAMETOOLONG; goto close_source; }
 		link[n] = '\0';
-		#if defined(__NR_symlink)
-			r = LINUX_SYSCALL(__NR_symlink, link, up);
-		#else
-			r = LINUX_SYSCALL(__NR_symlinkat, link, LINUX_AT_FDCWD, up);
-		#endif
-		if (r < 0 && r != -LINUX_EEXIST)
-			return r;
-		return 0;
+		struct eunion_copy_stage stage;
+		rv = eunion_copy_stage_prepare(&stage, 0);
+		if (rv < 0)
+			goto close_source;
+		rv = LINUX_SYSCALL(__NR_symlinkat, link, LINUX_AT_FDCWD, stage.path);
+		if (rv == 0)
+		{
+			stage.state = EUNION_COPY_STAGED;
+			rv = eunion_copy_times(LINUX_AT_FDCWD, stage.path,
+				LINUX_AT_SYMLINK_NOFOLLOW, &lower);
+		}
+		rv = rv < 0 ? eunion_copy_stage_abort(&stage, rv) :
+			eunion_copy_stage_publish(&stage, up);
+		if (published && stage.state == EUNION_COPY_PUBLISHED)
+			*published = 1;
 	}
+close_source:
+	eunion_release_fd(source);
+	return rv;
+}
 
-	// FIFO/socket/device: gVisor returns EPERM for fifo/socket. Keep it simple
-	// for the PoC and refuse copy-up of special files.
-	return -LINUX_EPERM;
+static int vchroot_copyup(const char* guest)
+{
+	return eunion_copyup_owned(guest, 0);
 }
 
 // Recursively copy up a guest subtree into the upper layer (node + ALL
@@ -671,7 +889,7 @@ int vchroot_copyup(const char* guest)
 #endif
 static int eunion_manage(const char* guest); // defined with the write-op helpers
 
-int vchroot_copyup_tree(const char* guest)
+static int vchroot_copyup_tree(const char* guest)
 {
 	if (!eunion_manage(guest))
 		return 0;
@@ -694,6 +912,9 @@ int vchroot_copyup_tree(const char* guest)
 		LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
 	if (fd < 0)
 		return 0; // best-effort; the dir itself is already up
+	fd = eunion_retain_fd(fd, 0);
+	if (fd < 0)
+		return fd;
 
 	int glen = (int)strlen(guest);
 	char dbuf[8192];
@@ -721,11 +942,10 @@ int vchroot_copyup_tree(const char* guest)
 				child[ci++] = '/';
 			memcpy(child + ci, nm, nl + 1);
 			int cr = vchroot_copyup_tree(child);
-			if (cr < 0) { LINUX_SYSCALL(__NR_close, fd); return cr; }
+			if (cr < 0) { eunion_release_fd(fd); return cr; }
 		}
 	}
-	LINUX_SYSCALL(__NR_close, fd);
-	return 0;
+	return eunion_release_fd(fd);
 }
 
 // -------- E-UNION whiteout + opaque markers ------------------------------
@@ -749,6 +969,7 @@ static const char EUNION_OPAQUE_XATTR[] = "user.union.opaque";
 #ifdef TEST
 int eunion_test_fail_whiteout;
 int eunion_test_fail_xattr;
+void (*eunion_test_before_publish)(const char* destination);
 #endif
 
 // E-UNION reserves the `user.union.` xattr namespace for its own overlay-private
@@ -840,138 +1061,6 @@ static int eunion_set_marker(const char* host, const char* name)
 	#endif
 }
 
-// Is the guest path whited-out in the upper layer? (upper object exists and
-// carries the whiteout marker.)
-static int eunion_is_whiteout(const char* guest)
-{
-	char up[4096];
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, up, sizeof(up)) < 0)
-		return 0;
-	stat_t st;
-	if (eunion_lstat(up, &st) != 0)
-		return 0;
-	return eunion_has_marker(up, EUNION_WH_XATTR);
-}
-
-// Record deletion of a guest path: leave an empty placeholder regular file in
-// the upper layer carrying the whiteout xattr, so the lower object stays hidden.
-int vchroot_whiteout(const char* guest)
-{
-	if (prefix_path_len < 0)
-		return -LINUX_ENOENT;
-#ifdef TEST
-	if (eunion_test_fail_whiteout > 0)
-	{
-		eunion_test_fail_whiteout--;
-		return -LINUX_EIO;
-	}
-#endif
-
-	int r = eunion_mkparents_upper(guest);
-	if (r < 0)
-		return r;
-
-	char up[4096];
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, up, sizeof(up)) < 0)
-		return -LINUX_ENAMETOOLONG;
-
-	// If an upper object already exists (e.g. a copied-up file), replace it with
-	// the placeholder. Try to create exclusively; if it exists, unlink + retry.
-	// NOTE: the placeholder must be owner-writable -- the kernel refuses to set
-	// a user.* xattr on a mode-0000 file (EACCES). The placeholder is never
-	// exposed to the guest (the resolver maps it to ENOENT), so its mode is
-	// irrelevant beyond letting us attach the marker.
-	int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, up,
-		LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL, 0600);
-	if (fd == -LINUX_EEXIST)
-	{
-		LINUX_SYSCALL(__NR_unlink, up);
-		fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, up,
-			LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL, 0600);
-	}
-	if (fd < 0)
-		return fd;
-	LINUX_SYSCALL(__NR_close, fd);
-
-	int mr = eunion_set_marker(up, EUNION_WH_XATTR);
-	if (mr < 0)
-	{
-		// roll back the placeholder so a failed whiteout doesn't masquerade as
-		// an empty file
-		LINUX_SYSCALL(__NR_unlink, up);
-		return mr;
-	}
-	return 0;
-}
-
-// Remove a whiteout marker (the path is being recreated). Removes the
-// placeholder file entirely so a subsequent copy-up / create can take its place.
-int vchroot_unwhiteout(const char* guest)
-{
-	char up[4096];
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, up, sizeof(up)) < 0)
-		return -LINUX_ENAMETOOLONG;
-	if (!eunion_is_whiteout(guest))
-		return 0; // nothing to do
-	int r = LINUX_SYSCALL(__NR_unlink, up);
-	if (r < 0 && r != -LINUX_ENOENT)
-		return r;
-	return 0;
-}
-
-// AFTER a successful mkdir: if the new name shadows a LOWER directory, the freshly
-// created upper dir must be made opaque, or the resolver/readdir would re-merge the
-// stale lower children (delete-recreate of a populated dir resurrects its old
-// contents). Set opaque ONLY when the lower namesake is itself a directory -- a
-// brand-new name with no lower dir namesake needs no marker (an opaque empty dir is
-// harmless but pointless, and we avoid touching the upper for the common case).
-// Must run AFTER the mkdir (vchroot_set_opaque copies the dir up, which only exists
-// post-mkdir). No-op when unmanaged or when nothing shadows a lower dir.
-int vchroot_post_mkdir(const char* guest)
-{
-	if (!eunion_manage(guest))
-		return 0;
-
-	// Does the new name shadow a LOWER directory? Only then is opacity needed --
-	// a mkdir of a brand-new name (no lower namesake, or a lower non-dir namesake)
-	// has nothing to mask.
-	char lo[4096];
-	if (eunion_host_path(libexec_path, libexec_path_len, guest, lo, sizeof(lo)) < 0)
-		return -LINUX_ENAMETOOLONG;
-	stat_t lst;
-	if (eunion_lstat(lo, &lst) != 0)
-		return 0; // no lower namesake: nothing to mask
-	if ((lst.st_mode & LINUX_S_IFMT) != LINUX_S_IFDIR)
-		return 0; // lower namesake is not a dir: no dir-merge to suppress
-
-	// The new upper dir shadows a populated lower dir. Mark it opaque so the stale
-	// lower children are not re-merged into the recreated dir.
-	return vchroot_set_opaque(guest);
-}
-
-// Mark an upper directory opaque so its lower namesake is not merged.
-int vchroot_set_opaque(const char* guest)
-{
-	int r = vchroot_copyup(guest); // ensure the dir exists in the upper layer
-	if (r < 0)
-		return r;
-	char up[4096];
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, up, sizeof(up)) < 0)
-		return -LINUX_ENAMETOOLONG;
-	return eunion_set_marker(up, EUNION_OPAQUE_XATTR);
-}
-
-// -------- E-UNION write-op wiring helpers --------------------------------
-//
-// These are the thin entrypoints the syscall-emulation sites call so the union
-// policy stays in one place. The pattern at a mutating site is:
-//   vchroot_prepare_write(guest);   // BEFORE vchroot_expand -> expand hits upper
-//   ... vchroot_expand(); real syscall ...
-//   vchroot_post_unlink(guest);     // AFTER a successful unlink/rmdir
-// All take an ABSOLUTE guest path (the shared template is addressed absolutely:
-// /usr, /System, ...). A relative or out-of-prefix path is a no-op success --
-// such writes never touch the read-only template, so there is nothing to do.
-
 // Is this a guest path we union-manage? (absolute, and a prefix is configured)
 static int eunion_manage(const char* guest)
 {
@@ -979,418 +1068,6 @@ static int eunion_manage(const char* guest)
 		&& guest && guest[0] == '/';
 }
 
-// Before a write/mutate: ensure the target lives in the writable upper layer so
-// the real syscall never mutates the shared template. If the path is lower-only
-// it is copied up; if it carries a whiteout the marker is cleared first (an
-// O_CREAT-style write resurrects a deleted name); absent-in-both and
-// already-upper are both no-op successes (the create lands in the upper).
-int vchroot_prepare_write(const char* guest)
-{
-	if (!eunion_manage(guest))
-		return 0;
-
-	// a whiteout means the name was deleted; writing it resurrects it
-	if (eunion_is_whiteout(guest))
-	{
-		int r = vchroot_unwhiteout(guest);
-		if (r < 0)
-			return r;
-		// fall through: nothing to copy up (it was deleted), create-in-upper
-		return 0;
-	}
-
-	int r = vchroot_copyup(guest);
-	if (r == -LINUX_ENOENT)
-		return 0; // absent in both layers: a create will make it fresh in upper
-	return r; // 0 if copied up or already upper; negative on real error
-}
-
-int vchroot_expand_for_meta_write(struct vchroot_expand_args* args)
-{
-	int length = (int)strlen(args->path);
-	int directory = length > 0 && args->path[length - 1] == '/';
-	int status = vchroot_expand(args);
-	if (status < 0)
-		return status;
-
-	// expand also supports creation, but metadata changes must neither create
-	// absent nodes nor resurrect whiteouts.
-	stat_t st;
-	status = eunion_lstat(args->path, &st);
-	if (status < 0)
-		return status;
-	if (directory && (st.st_mode & LINUX_S_IFMT) != LINUX_S_IFDIR)
-		return -LINUX_ENOTDIR;
-
-	char guest[4096];
-	struct eunion_resolver resolver = eunion_current_resolver();
-	status = eunion_guest_path_from_host(&resolver, args->path,
-		guest, sizeof(guest));
-	if (status < 0)
-		return -LINUX_ENAMETOOLONG;
-	if (status > 0 || !eunion_manage(guest))
-		return 0;
-
-	// args->flags selected the target or the link during expansion. Copy that
-	// canonical node, not the original spelling (which may be a symlink alias).
-	status = vchroot_copyup(guest);
-	if (status < 0)
-		return status;
-	return vchroot_upper_guest_path(guest, args->path, sizeof(args->path));
-}
-
-// Canonicalize a syscall path through the real vchroot resolver and convert the
-// resulting host path back to a guest path. AT_FDCWD cannot be passed to
-// vchroot_fdpath(), so it must go through vchroot_expand() using the process cwd.
-// Returning 1 means the path is outside both union layers and is intentionally
-// unmanaged; returning 0 means `out` contains an absolute guest path.
-int vchroot_canonical_guest_path(int dfd, const char* path, char* out, int cap)
-{
-	struct vchroot_expand_args expanded;
-	struct eunion_resolver resolver;
-	int status;
-
-	if (!path || !out || cap <= 0)
-		return -LINUX_EINVAL;
-	if ((int)strlen(path) + 1 > (int)sizeof(expanded.path))
-		return -LINUX_ENAMETOOLONG;
-	memcpy(expanded.path, path, strlen(path) + 1);
-	expanded.flags = 0;
-	expanded.dfd = dfd;
-	status = vchroot_expand(&expanded);
-	if (status < 0)
-		return status;
-
-	resolver = eunion_current_resolver();
-	status = eunion_guest_path_from_host(&resolver, expanded.path, out, cap);
-	if (status < 0)
-		return -LINUX_ENAMETOOLONG;
-	return status;
-}
-
-int vchroot_canonical_guest_create_path(int dfd, const char* path, char* out, int cap)
-{
-	int status = vchroot_canonical_guest_path(dfd, path, out, cap);
-	if (status != -LINUX_ENOENT)
-		return status;
-
-	// A whiteouted absolute leaf cannot be expanded through the resolver. The
-	// guest spelling is still the canonical create target; prepare_create() will
-	// clear its marker after the parent policy has been applied.
-	if (path[0] == '/')
-	{
-		if (eunion_guest_path_safe(path) < 0)
-			return -LINUX_EINVAL;
-		if ((int)strlen(path) + 1 > cap)
-			return -LINUX_ENAMETOOLONG;
-		memcpy(out, path, strlen(path) + 1);
-		return eunion_manage(path) ? 0 : 1;
-	}
-
-	// For a relative target, canonicalize the parent and append the leaf. This
-	// preserves dirfd semantics while allowing only the final component to be
-	// absent or whiteouted.
-	int length = (int)strlen(path);
-	int last_slash = -1;
-	for (int index = 0; index < length; index++)
-		if (path[index] == '/')
-			last_slash = index;
-	char parent[4096];
-	char leaf[4096];
-	if (last_slash < 0)
-	{
-		memcpy(parent, ".", 2);
-		memcpy(leaf, path, length + 1);
-	}
-	else
-	{
-		if (last_slash >= (int)sizeof(parent) ||
-			length - last_slash > (int)sizeof(leaf))
-			return -LINUX_ENAMETOOLONG;
-		memcpy(parent, path, last_slash);
-		parent[last_slash] = '\0';
-		memcpy(leaf, path + last_slash + 1, length - last_slash);
-	}
-	char canonical_parent[4096];
-	status = vchroot_canonical_guest_path(dfd, parent,
-		canonical_parent, sizeof(canonical_parent));
-	if (status != 0)
-		return status;
-	int parent_length = (int)strlen(canonical_parent);
-	int leaf_length = (int)strlen(leaf);
-	int separator = parent_length > 1 ? 1 : 0;
-	if (parent_length + separator + leaf_length + 1 > cap)
-		return -LINUX_ENAMETOOLONG;
-	memcpy(out, canonical_parent, parent_length);
-	if (separator)
-		out[parent_length++] = '/';
-	memcpy(out + parent_length, leaf, leaf_length + 1);
-	if (eunion_guest_path_safe(out) < 0)
-		return -LINUX_EINVAL;
-	return eunion_manage(out) ? 0 : 1;
-}
-
-// *at() variant: the mutating target is addressed RELATIVE to a directory fd
-// (openat/mkdirat/...). The plain vchroot_prepare_write only acts on absolute
-// guest paths, so a dirfd-relative write into a lower-only dir would otherwise
-// skip copy-up and hit the read-only template. Resolve the dirfd to its guest
-// path (vchroot_fdpath already detranslates upper AND lower -> guest), join the
-// relative path, and prepare_write the result. An absolute `rel`, AT_FDCWD with
-// a relative path we cannot resolve, or any failure falls back to the plain
-// absolute path handling (no-op for relative) -- never worse than before.
-int vchroot_prepare_write_at(int dfd, const char* rel)
-{
-	if (!rel)
-		return 0;
-	if (rel[0] == '/')
-		return vchroot_prepare_write(rel); // already absolute
-
-	// AT_FDCWD is represented by -100 and has no /proc/self/fd entry. Resolve it
-	// through the process cwd instead of silently skipping copy-up.
-	if (dfd == -100)
-	{
-		char guest[4096];
-		int status = vchroot_canonical_guest_path(dfd, rel, guest, sizeof(guest));
-		if (status < 0)
-			return status;
-		return status > 0 ? 0 : vchroot_prepare_write(guest);
-	}
-
-	// Other negative descriptors are invalid for a relative path. Preserve the
-	// existing unmanaged behavior rather than guessing a base directory.
-	if (dfd < 0)
-		return 0;
-
-	char base[4096];
-	struct vchroot_fdpath_args fp;
-	fp.fd = dfd; fp.path = base; fp.maxlen = sizeof(base);
-	if (vchroot_fdpath(&fp) < 0)
-		return 0; // cannot map the dirfd: leave to the absolute path (no-op)
-	// A SUCCESSFUL vchroot_fdpath() always yields a '/'-prefixed guest path (see its contract),
-	// so the only non-union base it can name is the EXIT_PATH escape hatch: an fd that lives
-	// OUTSIDE both union layers, whose objects belong to the native host root rather than to the
-	// union. Joining `rel` onto the hatch would synthesize a guest path that no layer can
-	// resolve, and the object behind the fd is not union-managed at all -- so a no-op success
-	// (0) is the correct outcome, exactly as for an unmappable dirfd just above. (This branch
-	// used to test `base[0] != '/'`, which the producer never emits on success: the predicate
-	// was dead and never answered the question its comment claimed.)
-	if (vchroot_is_exit_path(base))
-		return 0;
-
-	// join base + "/" + rel into a guest-absolute path
-	char guest[4096];
-	int bl = (int)strlen(base);
-	int rl = (int)strlen(rel);
-	if (bl + 1 + rl + 1 > (int)sizeof(guest))
-		return -LINUX_ENAMETOOLONG;
-	memcpy(guest, base, bl);
-	int gi = bl;
-	if (gi == 0 || guest[gi-1] != '/')
-		guest[gi++] = '/';
-	memcpy(guest + gi, rel, rl + 1);
-
-	return vchroot_prepare_write(guest);
-}
-
-// fd variant: a metadata op on an fd (fchmod/futimes/fsetxattr) has no path. If
-// the fd was opened on a lower-only object the inode is the template's; mutating
-// via the fd hits the shared template. Recover the fd's guest path, copy it up,
-// and return the guest path in `out` so the caller can RE-OPEN the upper copy and
-// retarget the op (the original fd still references the lower inode). Returns the
-// guest-path length (>0) on success, 0 if unmanaged / the fd escapes the union
-// (caller proceeds with the original fd), or a negative errno.
-int vchroot_prepare_write_fd(int fd, char* out, int cap)
-{
-	if (!out || cap <= 0)
-		return 0; // no buffer to return a path in: caller proceeds with the fd
-	out[0] = '\0';
-
-	char guest[4096];
-	struct vchroot_fdpath_args fp;
-	fp.fd = fd; fp.path = guest; fp.maxlen = sizeof(guest);
-	if (vchroot_fdpath(&fp) < 0)
-		return 0; // cannot map the fd: proceed with the original fd
-	if (guest[0] != '/')
-		return 0; // not an absolute guest path: not union-managed
-	// An fd that lives OUTSIDE both union layers detranslates to the EXIT_PATH escape hatch
-	// ("/Volumes/SystemRoot/..."), which is a real absolute path but points at the native host
-	// root, NOT the union. Such an fd is not union-managed -- proceed with the original fd.
-	if (vchroot_is_exit_path(guest))
-		return 0;
-
-	if (!eunion_manage(guest))
-		return 0;
-
-	int r = vchroot_prepare_write(guest);
-	if (r < 0)
-		return r;
-
-	int gl = (int)strlen(guest);
-	if (gl + 1 > cap)
-		return -LINUX_ENAMETOOLONG;
-	memcpy(out, guest, gl + 1);
-	return gl;
-}
-
-#ifndef LINUX_O_NOFOLLOW
-#define LINUX_O_NOFOLLOW 0400000 // Linux O_NOFOLLOW (x86); re-open the object itself
-#endif
-#ifndef LINUX_O_RDWR
-#define LINUX_O_RDWR 02 // Linux O_RDWR; for content-mutating fd ops (ftruncate)
-#endif
-#ifndef LINUX_O_PATH
-#define LINUX_O_PATH 010000000
-#endif
-
-// Preserve upper/unmanaged fd identity. A lower fd must still name the same
-// inode before copy-up; deleted or replaced lower paths cannot safely be
-// retargeted by this path-based policy and fail closed.
-int vchroot_fd_for_meta_write(int fd)
-{
-	int flags = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFL, 0);
-	if (flags < 0)
-		return flags;
-	if (flags & LINUX_O_PATH)
-		return -LINUX_EBADF;
-
-	char host[4096], guest[4096];
-	int status = vchroot_read_fd_path(fd, host, sizeof(host));
-	if (status < 0)
-		return status;
-	if (libexec_path_len <= 0 || prefix_path_len < 0)
-		return fd;
-	struct eunion_resolver resolver = eunion_current_resolver();
-	status = eunion_guest_path_from_host(&resolver, host, guest, sizeof(guest));
-	if (status < 0)
-		return -LINUX_ENAMETOOLONG;
-	if (status > 0)
-		return fd;
-
-	char upper[4096];
-	status = vchroot_upper_guest_path(guest, upper, sizeof(upper));
-	if (status < 0)
-		return status;
-	if (strcmp(host, upper) == 0)
-		return fd; // includes renamed/unlinked upper objects
-
-	stat_t original, named;
-#ifdef __NR_fstat64
-	status = LINUX_SYSCALL(__NR_fstat64, fd, &original);
-#else
-	status = LINUX_SYSCALL(__NR_fstat, fd, &original);
-#endif
-	if (status < 0)
-		return status;
-	status = eunion_lstat(host, &named);
-	if (status < 0)
-		return status == -LINUX_ENOENT ? -LINUX_ESTALE : status;
-	if (original.st_dev != named.st_dev || original.st_ino != named.st_ino)
-		return -LINUX_ESTALE;
-
-	struct eunion_resolver_result resolution;
-	if (eunion_resolve_path(&resolver, guest, &resolution) != 0)
-		return -LINUX_ENAMETOOLONG;
-	if (resolution.layer == EUNION_RESOLVER_ERROR)
-		return resolution.error;
-	if (resolution.layer == EUNION_RESOLVER_WHITEOUT ||
-		resolution.layer == EUNION_RESOLVER_MISSING)
-		return -LINUX_ESTALE;
-	status = vchroot_copyup(guest);
-	if (status < 0)
-		return status;
-
-	// Never expand again: an upper symlink replacing the fd's name must fail,
-	// not redirect the metadata operation onto its target.
-	return LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, upper,
-		LINUX_O_RDONLY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC, 0);
-}
-
-// High-level helper for CONTENT-mutating fd ops (ftruncate). Re-opens the upper
-// copy O_RDWR: unlike fchmod/
-// utimensat/fsetxattr (which only check inode perms and work on an O_RDONLY fd),
-// ftruncate REQUIRES a writable fd (an O_RDONLY fd yields EINVAL). Copy up the
-// fd's object if lower-only and hand back a FRESH writable fd on the upper copy
-// (caller applies the op and closes it). Returns the ORIGINAL fd unchanged if
-// unmanaged/escape/no-copyup, or a negative errno.
-int vchroot_fd_for_content_write(int fd)
-{
-	int flags = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFL, 0);
-	if (flags < 0)
-		return flags;
-	int access = flags & (LINUX_O_WRONLY | LINUX_O_RDWR);
-	if ((flags & LINUX_O_PATH) ||
-		(access != LINUX_O_WRONLY && access != LINUX_O_RDWR))
-		return -LINUX_EBADF;
-
-	char guest[4096];
-	int r = vchroot_prepare_write_fd(fd, guest, sizeof(guest));
-	if (r < 0)
-		return r;          // negative errno
-	if (r == 0)
-		return fd;         // unmanaged / escape / no path: use the original fd
-
-	// Copied up; guest now resolves to the UPPER copy. Re-open it O_RDWR so the
-	// caller's content op (ftruncate) has a writable fd. O_NOFOLLOW so we mutate
-	// the object itself, never a symlink target.
-	struct vchroot_expand_args vc;
-	vc.flags = 0;          // do not follow the final symlink
-	vc.dfd = -100;         // AT_FDCWD-equivalent; guest is absolute
-	int gl = (int)strlen(guest);
-	if (gl + 1 > (int)sizeof(vc.path))
-		return -LINUX_ENAMETOOLONG;
-	memcpy(vc.path, guest, gl + 1);
-	int er = vchroot_expand(&vc);
-	if (er < 0)
-		return er;
-
-	int nfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, vc.path,
-		LINUX_O_RDWR | LINUX_O_NOFOLLOW, 0);
-	if (nfd < 0)
-		return nfd;
-	return nfd;            // != fd: caller applies the op to nfd and closes it
-}
-
-// BEFORE an unlink/rmdir: decide the union policy and tell the caller whether to
-// run the host delete syscall. The lower template is a SHARED live directory
-// (not a read-only mount), so a delete that reaches a lower host path would
-// physically remove the object from the template for EVERY prefix. We must never
-// let the real syscall touch a lower-only name.
-//
-//   lower-only name  -> drop a whiteout, return VCHROOT_UNLINK_SKIP: the caller
-//                       must NOT call the host syscall (the name is now hidden).
-//   upper present    -> return VCHROOT_UNLINK_PROCEED: the caller deletes the
-//                       upper object, then calls vchroot_post_unlink() to drop a
-//                       whiteout if the name also exists in the template.
-//   absent in both / unmanaged -> VCHROOT_UNLINK_PROCEED (let the syscall ENOENT
-//                       naturally; nothing to hide).
-int vchroot_prepare_unlink(const char* guest)
-{
-	if (!eunion_manage(guest))
-		return VCHROOT_UNLINK_PROCEED;
-
-	// upper object present? then the real delete targets the upper copy -> proceed
-	char up[4096];
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, up, sizeof(up)) < 0)
-		return -LINUX_ENAMETOOLONG;
-	stat_t ust;
-	if (eunion_lstat(up, &ust) == 0)
-		return VCHROOT_UNLINK_PROCEED; // delete the upper; post_unlink handles lower
-
-	// no upper object. is it in the lower template?
-	char lo[4096];
-	if (eunion_host_path(libexec_path, libexec_path_len, guest, lo, sizeof(lo)) < 0)
-		return -LINUX_ENAMETOOLONG;
-	stat_t lst;
-	if (eunion_lstat(lo, &lst) != 0)
-		return VCHROOT_UNLINK_PROCEED; // absent in both: let the syscall ENOENT
-
-	// lower-only: NEVER delete from the shared template. Hide it with a whiteout
-	// and tell the caller to skip the host delete entirely.
-	int r = vchroot_whiteout(guest);
-	if (r < 0)
-		return r;
-	return VCHROOT_UNLINK_SKIP;
-}
 
 // Materialize a guest DIRECTORY path in the upper layer, following any symlink at
 // the final component to its REAL target dir. A create lands at <parent>/<leaf>,
@@ -1497,143 +1174,11 @@ static int eunion_copyup_parent(const char* guest)
 	return eunion_copyup_dir_resolved(parent);
 }
 
-// BEFORE a rename's DESTINATION is committed: ensure the move lands in the upper
-// layer and never mutates the shared template.
-//   * copy up the destination's PARENT dir (if lower-only, the expanded dest
-//     would otherwise point into the template and the host rename would move
-//     INTO it);
-//   * if the destination NAME exists only in the lower template, whiteout it so
-//     the old template content is hidden once the renamed object takes the name
-//     (the host rename targets the upper path; the lower namesake stays on disk
-//     but must be masked).
-//   * if a whiteout already sits at the dest, clear it (the rename recreates it).
-int vchroot_prepare_rename_dest(const char* guest)
-{
-	if (!eunion_manage(guest))
-		return 0;
+static void eunion_fd_namespace_changed(const struct eunion_mutation*);
+static int vchroot_readdir_merge(const char* guest, char* out, int cap);
+#include "eunion_mutation.inc"
+#include "eunion_fd_state.inc"
 
-	int r = eunion_copyup_parent(guest);
-	if (r < 0)
-		return r;
-
-	// a stale whiteout at the dest must be cleared so the moved object is visible
-	if (eunion_is_whiteout(guest))
-	{
-		r = vchroot_unwhiteout(guest);
-		if (r < 0)
-			return r;
-		return 0; // it was deleted; nothing in the template to mask
-	}
-
-	// dest present in the upper already? the host rename overwrites it -> fine
-	char up[4096];
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, up, sizeof(up)) < 0)
-		return -LINUX_ENAMETOOLONG;
-	stat_t ust;
-	if (eunion_lstat(up, &ust) == 0)
-		return 0;
-
-	// dest only in the lower template: mask it with a whiteout so the old content
-	// does not show through after the rename publishes the new upper object.
-	char lo[4096];
-	if (eunion_host_path(libexec_path, libexec_path_len, guest, lo, sizeof(lo)) < 0)
-		return -LINUX_ENAMETOOLONG;
-	stat_t lst;
-	if (eunion_lstat(lo, &lst) == 0)
-		return vchroot_whiteout(guest);
-
-	return 0; // absent in both: a plain create-in-upper
-}
-
-int vchroot_upper_guest_path(const char* guest, char* out, int cap)
-{
-	if (!out || cap <= 0)
-		return -LINUX_EINVAL;
-	if (!eunion_manage(guest))
-		return 1;
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, out, cap) < 0)
-		return -LINUX_ENAMETOOLONG;
-	return 0;
-}
-
-// BEFORE creating a new entry (mkdir/mknod/mkfifo/symlink/...): ensure the
-// PARENT dir lives in the writable upper layer (else the create lands inside the
-// shared template) and clear any whiteout at the new name (an explicit create
-// resurrects a previously deleted name). Does NOT create the entry itself.
-int vchroot_prepare_create(const char* guest)
-{
-	if (!eunion_manage(guest))
-		return 0;
-	if (eunion_is_whiteout(guest))
-	{
-		int r = vchroot_unwhiteout(guest);
-		if (r < 0)
-			return r;
-	}
-	int r = eunion_copyup_parent(guest);
-	if (r < 0)
-		return r;
-	if (eunion_is_whiteout(guest))
-		return vchroot_unwhiteout(guest);
-	return 0;
-}
-
-int vchroot_prepare_create_path(const char* guest, char* out, int cap, int exclusive)
-{
-	if (!eunion_manage(guest))
-		return 0;
-	if (exclusive) {
-		struct eunion_resolver resolver = eunion_current_resolver();
-		struct eunion_resolver_result resolution;
-		if (eunion_resolve_path(&resolver, guest, &resolution) != 0)
-			return -LINUX_ENAMETOOLONG;
-		if (resolution.layer == EUNION_RESOLVER_ERROR)
-			return resolution.error;
-		if (resolution.layer == EUNION_RESOLVER_UPPER ||
-			resolution.layer == EUNION_RESOLVER_LOWER)
-			return -LINUX_EEXIST;
-	} else {
-		int r = vchroot_prepare_write(guest);
-		if (r < 0)
-			return r;
-	}
-	int r = vchroot_prepare_create(guest);
-	if (r < 0)
-		return r;
-	if (eunion_host_path(prefix_path, prefix_path_len, guest, out, cap) < 0)
-		return -LINUX_ENAMETOOLONG;
-	return 1;
-}
-
-// After a successful unlink/rmdir of the upper object: if the name still exists
-// in the lower template, drop a whiteout so it stays deleted. If it was
-// upper-only (absent from lower), do nothing -- the unlink already removed it.
-int vchroot_post_unlink(const char* guest)
-{
-	if (!eunion_manage(guest))
-		return 0;
-
-	char lo[4096];
-	if (eunion_host_path(libexec_path, libexec_path_len, guest, lo, sizeof(lo)) < 0)
-		return -LINUX_ENAMETOOLONG;
-
-	stat_t lst;
-	if (eunion_lstat(lo, &lst) != 0)
-		return 0; // not in the template: nothing to hide
-
-	return vchroot_whiteout(guest);
-}
-
-// Before re-creating a name (mkdir/create over a previously deleted name): clear
-// any whiteout marker so the new object is visible. No-op if not whited out.
-int vchroot_pre_mkdir(const char* guest)
-{
-	if (!eunion_manage(guest))
-		return 0;
-	if (!eunion_is_whiteout(guest))
-		return 0;
-	return vchroot_unwhiteout(guest);
-}
 
 // Growable name storage uses private mappings, not a guest allocator: fork
 // inherits valid COW storage without depending on allocator or atfork locks.
@@ -1769,7 +1314,7 @@ static int eunion_readdir_merge(const char* guest,
 	// 1. upper layer: emit non-whiteout names; record whiteout names so the
 	//    lower namesake is suppressed (tracked in a separate seen-set).
 	{
-		int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, up, LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
+		int dfd = eunion_retain_fd(LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, up, LINUX_O_RDONLY | LINUX_O_DIRECTORY | LINUX_O_CLOEXEC, 0), 0);
 		if (dfd >= 0)
 		{
 			char dirents[8192];
@@ -1784,6 +1329,7 @@ static int eunion_readdir_merge(const char* guest,
 					const char* nm = de->d_name;
 					if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')))
 						continue;
+					if (!strcmp(guest, "/") && !strcmp(nm, ".union-work")) continue;
 
 					char child[4096];
 					int hl = (int)strlen(up), nl = (int)strlen(nm);
@@ -1801,8 +1347,9 @@ static int eunion_readdir_merge(const char* guest,
 				}
 			}
 			result = len;
-upper_done:
-			LINUX_SYSCALL(__NR_close, dfd);
+upper_done: ;
+			int closed = eunion_release_fd(dfd);
+			if (result >= 0 && closed < 0) result = closed;
 			if (result < 0)
 				return result;
 		}
@@ -1820,7 +1367,7 @@ upper_done:
 	{
 		if (eunion_host_path(libexec_path, libexec_path_len, guest, lo, sizeof(lo)) < 0)
 			return -LINUX_ENAMETOOLONG;
-		int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, lo, LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
+		int dfd = eunion_retain_fd(LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, lo, LINUX_O_RDONLY | LINUX_O_DIRECTORY | LINUX_O_CLOEXEC, 0), 0);
 		if (dfd >= 0)
 		{
 			char dirents[8192];
@@ -1835,6 +1382,7 @@ upper_done:
 					const char* nm = de->d_name;
 					if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')))
 						continue;
+					if (!strcmp(guest, "/") && !strcmp(nm, ".union-work")) continue;
 					// suppressed by a whiteout in the upper?
 					if (name_in_set(hidden, nm))
 						continue;
@@ -1844,8 +1392,9 @@ upper_done:
 				}
 			}
 			result = len;
-lower_done:
-			LINUX_SYSCALL(__NR_close, dfd);
+lower_done: ;
+			int closed = eunion_release_fd(dfd);
+			if (result >= 0 && closed < 0) result = closed;
 			if (result < 0)
 				return result;
 		}
@@ -1866,7 +1415,7 @@ lower_done:
 // silent-empty failure an out-of-union directory caused on the fd-keyed path. Refuse the hatch
 // loudly instead of lying: an out-of-union caller already holds the fd and must ask the kernel
 // directly (vchroot_getdents_merge() / raw getdents64), where the raw pass-through applies.
-int vchroot_readdir_merge(const char* guest, char* out, int cap)
+static int vchroot_readdir_merge(const char* guest, char* out, int cap)
 {
 	if (!out || cap <= 0 || !guest)
 		return -LINUX_EINVAL;
@@ -1879,331 +1428,7 @@ int vchroot_readdir_merge(const char* guest, char* out, int cap)
 	return result;
 }
 
-// -------- E-UNION paged getdents merge (per-fd state) --------------------
-//
-// getdirentries works on an fd and streams the directory in pages; the kernel
-// tracks the offset for the UPPER fd only. To present a MERGED view (upper wins,
-// lower merged in, whiteouts subtracted, opaque honoured) across an arbitrary
-// number of pages WITHOUT the getdents64 rewind hazards, we materialize the full
-// merged name list ONCE per open dir fd into a growable owned snapshot, then
-// hand it back page by page. The
-// emulation site calls:
-//   vchroot_getdents_merge(fd, out, cap)  instead of raw getdents64(fd, ...)
-//   vchroot_dir_closed(fd)                from close()/closedir() teardown
-// rewinddir (lseek(fd,0)) is detected by the emulation, which calls
-// vchroot_dir_closed(fd) so the next getdents re-materializes from the start.
-// This remains an unsynchronized per-fd cache, not an OFD cursor:
-// dup/fork copy the current position rather than sharing it. Concurrent
-// enumeration/close/rewind/dup remain separate architecture limitations.
-
-#define EUNION_MAXDIRS  256
-
-struct eunion_dir_state
-{
-	int  fd;                    // upper fd this state tracks (-1 = free slot)
-	int  ready;                 // snapshot materialized?
-	size_t cursor;              // byte offset of the next name to emit
-	char guest[4096];           // guest dir path (for per-entry d_type/d_ino lstat)
-	struct eunion_name_buffer names; // uniquely owned NUL-separated snapshot
-};
-
-static struct eunion_dir_state eunion_dirs[EUNION_MAXDIRS];
-static int eunion_dirs_inited = 0;
-
-static void eunion_dirs_init(void)
-{
-	if (eunion_dirs_inited)
-		return;
-	for (int i = 0; i < EUNION_MAXDIRS; i++)
-		eunion_dirs[i].fd = -1;
-	eunion_dirs_inited = 1;
-}
-
-static struct eunion_dir_state* eunion_dir_find(int fd)
-{
-	eunion_dirs_init();
-	for (int i = 0; i < EUNION_MAXDIRS; i++)
-		if (eunion_dirs[i].fd == fd)
-			return &eunion_dirs[i];
-	return 0;
-}
-
-// Free per-fd merge state (call from close()/closedir() and on rewinddir).
-// Idempotent.
-void vchroot_dir_closed(int fd)
-{
-	struct eunion_dir_state* s = eunion_dir_find(fd);
-	if (!s)
-		return;
-	s->ready = 0;
-	eunion_name_buffer_release(&s->names);
-	s->cursor = 0;
-	s->fd = -1;
-}
-
-void vchroot_dir_rewind(int fd)
-{
-	vchroot_dir_closed(fd);
-}
-
-int vchroot_dir_seek(int fd, long long offset, int whence, long long* result)
-{
-	struct eunion_dir_state* s = eunion_dir_find(fd);
-	if (!s || !s->ready)
-		return 0;
-	*result = -LINUX_EINVAL;
-	if (whence == 1) { // SEEK_CUR
-		if (offset < -(long long)s->cursor ||
-				offset > (long long)(s->names.used - s->cursor))
-			return 1;
-		offset += (long long)s->cursor;
-	} else if (whence != 0) { // SEEK_SET
-		return 1;
-	}
-	if (offset < 0 || (unsigned long long)offset > s->names.used)
-		return 1;
-	// Only cookies emitted at name boundaries are valid.
-	if (offset != 0 && s->names.data[offset - 1] != '\0')
-		return 1;
-	s->cursor = (size_t)offset;
-	*result = offset;
-	if (offset == 0 && whence == 0)
-		vchroot_dir_rewind(fd);
-	return 1;
-}
-
-static struct eunion_dir_state* eunion_dir_alloc(int fd)
-{
-	struct eunion_dir_state* s = eunion_dir_find(fd);
-	if (!s)
-	{
-		for (int i = 0; i < EUNION_MAXDIRS; i++)
-			if (eunion_dirs[i].fd == -1) { s = &eunion_dirs[i]; break; }
-	}
-	if (!s)
-		return 0; // caller reports explicit capacity exhaustion
-	s->ready = 0;
-	eunion_name_buffer_release(&s->names);
-	s->names.growable = 1;
-	s->cursor = 0;
-	s->fd = fd;
-	return s;
-}
-
-int vchroot_dir_dup(int oldfd, int newfd)
-{
-	if (oldfd == newfd)
-		return 0;
-	struct eunion_dir_state* source = eunion_dir_find(oldfd);
-	if (!source)
-	{
-		vchroot_dir_closed(newfd);
-		return 0;
-	}
-
-	// Clone before changing the target: allocation failure leaves both
-	// existing states intact and never publishes a shared owning pointer.
-	struct eunion_name_buffer names = { .growable = 1 };
-	if (source->ready && source->names.used)
-	{
-		int result = eunion_name_buffer_grow(&names, source->names.used);
-		if (result < 0)
-			return result;
-		memcpy(names.data, source->names.data, source->names.used);
-		names.used = source->names.used;
-		names.count = source->names.count;
-	}
-	struct eunion_dir_state* target = eunion_dir_alloc(newfd);
-	if (!target)
-	{
-		eunion_name_buffer_release(&names);
-		return -LINUX_EMFILE;
-	}
-	if (source->ready)
-	{
-		memcpy(target->guest, source->guest, strlen(source->guest) + 1);
-		target->cursor = source->cursor;
-		target->names = names; // move: the local buffer is no longer released
-		target->ready = 1;
-	}
-	return 0;
-}
-
-// append one linux_dirent64 record for `name` into out; returns bytes used or
-// 0 if it would not fit (caller stops this page). The ON-WIRE header is the
-// fields up to d_name (NOT sizeof(struct), which may be inflated by a fixed
-// d_name[] in some copies of the struct in scope).
-// Linux DT_* dirent type codes (stable kernel ABI; same values on all arches).
-#ifndef EUNION_DT_UNKNOWN
-#define EUNION_DT_UNKNOWN  0
-#define EUNION_DT_DIR      4
-#define EUNION_DT_REG      8
-#define EUNION_DT_LNK     10
-#endif
-#ifndef LINUX_S_IFREG
-#define LINUX_S_IFREG 0100000
-#endif
-
-// Map a stat st_mode to a DT_* dirent type. Covers the common file kinds; any
-// other format (fifo/sock/chr/blk) falls back to DT_UNKNOWN, which is always a
-// legal value for a caller to see.
-static unsigned char eunion_dt_from_mode(unsigned int mode)
-{
-	unsigned int fmt = mode & LINUX_S_IFMT;
-	if (fmt == LINUX_S_IFDIR) return EUNION_DT_DIR;
-	if (fmt == LINUX_S_IFREG) return EUNION_DT_REG;
-	if (fmt == LINUX_S_IFLNK) return EUNION_DT_LNK;
-	return EUNION_DT_UNKNOWN;
-}
-
-// Append one linux_dirent64 record for the merged entry `name` under guest dir
-// `dirguest`. overlayfs presents a valid d_type and a real d_ino for each merged
-// entry, so we lstat the resolved object (upper layer wins, else lower) and fill
-// d_type/d_ino from it instead of synthesizing DT_UNKNOWN/ino=1. If the entry
-// cannot be resolved/stat'd (a transient race) we still emit the name with a
-// DT_UNKNOWN fallback rather than dropping it -- a missing entry is worse than an
-// unknown type a caller can recover from with its own stat.
-static int eunion_emit_dirent(char* out, int cap, int used,
-		const char* dirguest, const char* name, size_t next_offset)
-{
-	int nl = (int)strlen(name) + 1;
-	int hdr = (int)__builtin_offsetof(struct linux_dirent64, d_name);
-	int reclen = hdr + nl;
-	reclen = (reclen + 7) & ~7; // 8-byte align like the kernel
-	if (reclen > cap - used)
-		return 0;
-
-	// resolve dirguest/name to a host path (upper wins) and lstat for type+ino.
-	unsigned char dtype = EUNION_DT_UNKNOWN;
-	unsigned long dino = 0;
-	{
-		char gchild[4096];
-		int dl = (int)strlen(dirguest), nm = (int)strlen(name);
-		if (dl + 1 + nm + 1 <= (int)sizeof(gchild))
-		{
-			memcpy(gchild, dirguest, dl);
-			int gi = dl;
-			if (gi == 0 || gchild[gi-1] != '/')
-				gchild[gi++] = '/';
-			memcpy(gchild + gi, name, nm + 1);
-
-			stat_t st;
-			char host[4096];
-			int got = 0;
-			if (eunion_host_path(prefix_path, prefix_path_len, gchild, host, sizeof(host)) >= 0
-				&& eunion_lstat(host, &st) == 0)
-				got = 1;
-			else if (libexec_path_len > 0
-				&& eunion_host_path(libexec_path, libexec_path_len, gchild, host, sizeof(host)) >= 0
-				&& eunion_lstat(host, &st) == 0)
-				got = 1;
-			if (got)
-			{
-				dtype = eunion_dt_from_mode((unsigned int)st.st_mode);
-				dino = (unsigned long)st.st_ino;
-			}
-		}
-	}
-
-	struct linux_dirent64* de = (struct linux_dirent64*) (out + used);
-	de->d_ino = dino ? dino : 1; // real inode; 1 only as a last-resort fallback
-	de->d_off = next_offset;
-	de->d_reclen = (unsigned short) reclen;
-	de->d_type = dtype;
-	memcpy(de->d_name, name, nl);
-	return reclen;
-}
-
-// Paged merged getdents. `fd` is the UPPER directory fd already opened by the
-// emulation. Returns bytes written into out (>0), 0 at end of the merged
-// stream, or a negative Linux errno. On first call it materializes the full
-// merged listing; subsequent calls page it out.
-int vchroot_getdents_merge(int fd, char* out, int cap)
-{
-	if (prefix_path_len < 0)
-		return -LINUX_ENOENT;
-
-	// Union inactive (no template configured for this prefix): pass straight
-	// through to the real getdents64 so callers see the kernel's true d_ino /
-	// d_type. The merge path synthesizes those (d_ino=1, DT_UNKNOWN), which is
-	// fine for a merged listing but must NOT be imposed when there is nothing to
-	// merge -- otherwise an EUNION build regresses every readdir even with the
-	// union switched off.
-	if (libexec_path_len <= 0)
-		return LINUX_SYSCALL(__NR_getdents64, fd, out, cap);
-	if (!out || cap <= 0)
-		return -LINUX_EINVAL;
-
-	struct eunion_dir_state* s = eunion_dir_find(fd);
-	if (!s)
-	{
-		s = eunion_dir_alloc(fd);
-		if (!s)
-			return -LINUX_EMFILE;
-	}
-
-	if (!s->ready)
-	{
-		// recover the guest dir path from the upper fd, then materialize the
-		// merged listing once.
-		char guest[4096];
-		struct vchroot_fdpath_args fp;
-		fp.fd = fd; fp.path = guest; fp.maxlen = sizeof(guest);
-		// An fd that is not under the union has nothing to merge, so it must take the raw
-		// getdents64 pass-through. That covers TWO cases: vchroot_fdpath() failing (fd under
-		// neither root) AND vchroot_fdpath() succeeding with the EXIT_PATH escape hatch (an fd
-		// outside both union layers, e.g. a native-host-root directory reached as
-		// /Volumes/SystemRoot/...). Merging the escape hatch would look up
-		// <prefix>/Volumes/SystemRoot/... in both layers, find neither, and report an EMPTY
-		// directory for a directory that has entries -- the caller cannot tell that from an
-		// empty one, because no error comes back.
-		//
-		// Do NOT reorder these operands. `guest` is written ONLY by a SUCCESSFUL
-		// vchroot_fdpath(), so the fdpath call must be evaluated first; the || short-circuit
-		// guarantees exactly that. Swapping them (`vchroot_is_exit_path(guest) || ...`) would
-		// inspect an uninitialised buffer whenever the fd cannot be mapped.
-		if (vchroot_fdpath(&fp) < 0 || vchroot_is_exit_path(guest))
-		{
-			vchroot_dir_closed(fd);
-			return LINUX_SYSCALL(__NR_getdents64, fd, out, cap);
-		}
-
-		struct eunion_name_buffer visible = { .growable = 1 };
-		struct eunion_name_buffer hidden = { .growable = 1 };
-		int result = eunion_readdir_merge(guest, &visible, &hidden);
-		eunion_name_buffer_release(&hidden);
-		if (result < 0)
-		{
-			eunion_name_buffer_release(&visible);
-			vchroot_dir_closed(fd);
-			return result;
-		}
-
-		// remember the guest dir path so the emitter can lstat each entry for a
-		// real d_type/d_ino (overlay presents valid types, not DT_UNKNOWN).
-		memcpy(s->guest, guest, strlen(guest) + 1);
-		// Publish only a complete snapshot; close/rewind own its release.
-		eunion_name_buffer_release(&s->names);
-		s->names = visible;
-		s->cursor = 0;
-		// Byte count is maintained during collection; no second name scan.
-		s->ready = 1;
-	}
-
-	// page out from cursor
-	int written = 0;
-	while (s->cursor < s->names.used)
-	{
-		const char* name = s->names.data + s->cursor;
-		size_t next_offset = s->cursor + strlen(name) + 1;
-		int w = eunion_emit_dirent(out, cap, written, s->guest, name, next_offset);
-		if (!w)
-			return written ? written : -LINUX_EINVAL;
-		written += w;
-		s->cursor = next_offset;
-	}
-	return written; // 0 when cursor reaches used -> end of merged stream
-}
+#include "eunion_dir_state.inc"
 #endif
 
 // ASCII case-insensitive compare of the first n bytes, with NO dependency on a
@@ -2401,45 +1626,50 @@ int vchroot_expand(struct vchroot_expand_args* args)
 
 	if (*input_path != '/')
 	{
-		char buf[50];
-
-		if (args->dfd != -100)
-			__simple_sprintf(buf, "/proc/self/fd/%d", args->dfd);
-		else
-			strcpy(buf, "/proc/self/cwd");
-
-		#if defined(__NR_readlink)
-			int rv = LINUX_SYSCALL(__NR_readlink, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
-		#else
-			int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
-		#endif
-
-		if (rv < 0)
-		{
-#ifndef TEST
-			__simple_printf("    dfd %d -> err %d!\n", args->dfd, rv);
+		char proc[50];
+		if (args->dfd != -100) {
+#ifdef EUNION
+			stat_t directory;
+			int status = eunion_native_fstat(args->dfd, &directory);
+			if (status < 0) return status;
+			if ((directory.st_mode & LINUX_S_IFMT) != LINUX_S_IFDIR)
+				return -LINUX_ENOTDIR;
 #endif
-			return rv;
-		}
-		
-		// If we got "/", then turn it into "", because our algorithm will add a trailing slash later
-		if (rv == 1 && ctxt.current_path[0] == '/')
-		{
-			ctxt.current_path[0] = '\0';
-			ctxt.current_path_len = 0;
-		}
-		else
-		{
-			ctxt.current_path_len = rv;
-			ctxt.current_path[rv] = '\0';
-		}
-
-		// Are we outside the vchrooted area already?
-		if (ctxt.current_path_len < ctxt.current_root_len || strncmp(ctxt.current_path, ctxt.current_root, ctxt.current_root_len) != 0)
-		{
+			__simple_sprintf(proc, "/proc/self/fd/%d", args->dfd);
+		} else strcpy(proc, "/proc/self/cwd");
+#if defined(__NR_readlink)
+		int length = LINUX_SYSCALL(__NR_readlink, proc, ctxt.current_path, sizeof(ctxt.current_path) - 1);
+#else
+		int length = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, proc, ctxt.current_path, sizeof(ctxt.current_path) - 1);
+#endif
+		if (length < 0) return length;
+		if (length >= (int)sizeof(ctxt.current_path) - 1) return -LINUX_ENAMETOOLONG;
+		ctxt.current_path[length] = '\0';
+#ifdef EUNION
+		char guest[4096];
+		int bound = args->dfd != -100 ? eunion_fd_bound_guest(args->dfd, guest, sizeof(guest)) : 0;
+		if (bound < 0) return bound;
+		struct eunion_resolver resolver = eunion_current_resolver();
+		int mapped = bound > 0 ? 0 : eunion_guest_path_from_host(&resolver,
+			ctxt.current_path, guest, sizeof(guest));
+		if (mapped < 0) return -LINUX_ENAMETOOLONG;
+		if (mapped == 0) {
+			if (eunion_host_path(prefix_path, prefix_path_len, guest,
+				ctxt.current_path, sizeof(ctxt.current_path)) < 0) return -LINUX_ENAMETOOLONG;
+			length = (int)strlen(ctxt.current_path);
+		} else {
 			ctxt.current_root = "";
 			ctxt.current_root_len = 0;
 		}
+#else
+		if (length < ctxt.current_root_len || strncmp(ctxt.current_path, ctxt.current_root, ctxt.current_root_len)) {
+			ctxt.current_root = "";
+			ctxt.current_root_len = 0;
+		}
+#endif
+		if (length == 1 && ctxt.current_path[0] == '/') length = 0;
+		ctxt.current_path[length] = '\0';
+		ctxt.current_path_len = length;
 	}
 
 	int rv = vchroot_run(input_path, &ctxt);
@@ -2566,6 +1796,10 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 
 						if (guest_path_status == 0)
 						{
+							/* Staging and the namespace-lock inode are internal
+							 * authority, not guest-addressable files. */
+							if (!strncmp(relbuf, "/.union-work", 12) &&
+								(!relbuf[12] || relbuf[12] == '/')) return -LINUX_ENOENT;
 							struct eunion_resolver_result resolution;
 							int root_len;
 
@@ -2774,9 +2008,14 @@ static bool next_component(const char* from, const char** end)
 // result MUST therefore consult vchroot_is_exit_path() first: applying those semantics to the
 // hatch silently addresses <prefix>/Volumes/SystemRoot/... and <libexec>/Volumes/SystemRoot/...,
 // paths that exist under neither root, so the union reports an empty result for a real object
-// (see vchroot_getdents_merge() and vchroot_prepare_write_fd() for the two callers that do ask).
+// Unmanaged descriptors retain this explicit host-escape representation.
 int vchroot_fdpath(struct vchroot_fdpath_args* args)
 {
+#ifdef EUNION
+	int bound = eunion_fd_bound_guest(args->fd, args->path, args->maxlen);
+	if (bound < 0) return bound;
+	if (bound > 0) return 0;
+#endif
 	char link[4096];
 	int rv = vchroot_read_fd_path(args->fd, link, sizeof(link));
 	if (rv < 0)
@@ -2825,6 +2064,7 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
 int vchroot_unexpand(struct vchroot_unexpand_args* args)
 {
 #ifdef EUNION
+	if (args->path[0] != '/') return 0; /* preserve native relative Unix addresses */
 	char guest_path[sizeof(args->path)];
 	struct eunion_resolver resolver = eunion_current_resolver();
 	int guest_path_status = eunion_guest_path_from_host(&resolver,

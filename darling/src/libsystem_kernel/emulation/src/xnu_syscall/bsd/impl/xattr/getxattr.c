@@ -5,7 +5,6 @@
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
-#include <darling/emulation/conversion/xattr/getxattr.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xattr_names.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
@@ -16,6 +15,11 @@ long sys_getxattr(const char* path, const char* name, char* value,
 {
 	int ret;
 	char linux_name[XATTR_LINUX_NAME_MAX];
+
+	if (!name)
+		return -EFAULT;
+	if (options & ~XATTR_GUEST_NOFOLLOW)
+		return -EINVAL;
 
 	if (pos != 0)
 		return -ERANGE;
@@ -28,16 +32,18 @@ long sys_getxattr(const char* path, const char* name, char* value,
 	// must be invisible to the guest -- a getxattr of one returns ENOATTR exactly
 	// as if the attribute did not exist, so the guest cannot probe the union's
 	// internal whiteout/opaque bookkeeping.
-	if (vchroot_xattr_is_marker(name))
+	if (vchroot_xattr_is_marker(linux_name))
 		return -ENOATTR;
 #endif
 
 	struct vchroot_expand_args vc;
-	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+	vc.flags = (options & XATTR_GUEST_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
 	vc.dfd = get_perthread_wd();
 
 	if (!path)
 		return -EFAULT;
+	if (strlen(path) >= sizeof(vc.path))
+		return -ENAMETOOLONG;
 
 	strcpy(vc.path, path);
 	ret = vchroot_expand(&vc);
@@ -45,10 +51,8 @@ long sys_getxattr(const char* path, const char* name, char* value,
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	ret = LINUX_SYSCALL(__NR_getxattr, vc.path, linux_name, value, size);
+	/* Expansion has already applied guest final-follow policy. */
+	ret = LINUX_SYSCALL(__NR_lgetxattr, vc.path, linux_name, value, size);
 
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	return 0;
+	return xattr_native_result(ret);
 }

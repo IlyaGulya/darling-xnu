@@ -10,15 +10,15 @@ long sys_fchmod(int fd, int mode)
 	int ret;
 
 #ifdef EUNION
-	// E-UNION: if `fd` was opened on a lower-only object, mutating its metadata
-	// via the fd would hit the SHARED template. Copy it up and operate on a fresh
-	// fd targeting the upper copy. Returns the original fd if unmanaged.
-	int wfd = vchroot_fd_for_meta_write(fd);
-	if (wfd < 0)
-		return errno_linux_to_bsd(wfd);
-	ret = LINUX_SYSCALL2(__NR_fchmod, wfd, mode);
-	if (wfd != fd)
-		LINUX_SYSCALL(__NR_close, wfd);
+	struct eunion_fd_mutation mutation = {0};
+	int effect_fd;
+	ret = vchroot_fd_mutation_prepare(&mutation, fd, EUNION_INTENT_METADATA_WRITE, &effect_fd);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	ret = LINUX_SYSCALL2(__NR_fchmod, effect_fd, mode);
+	int finished = vchroot_fd_mutation_finish(&mutation, ret);
+	if (finished < 0)
+		ret = finished;
 #else
 	ret = LINUX_SYSCALL2(__NR_fchmod, fd, mode);
 #endif

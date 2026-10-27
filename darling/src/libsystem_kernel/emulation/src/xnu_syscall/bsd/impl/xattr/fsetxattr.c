@@ -11,31 +11,33 @@
 long sys_fsetxattr(int fd, const char* name, const void* value,
 		unsigned long size, unsigned int pos, int options)
 {
-	int ret;
+	long ret;
+	char linux_name[XATTR_LINUX_NAME_MAX];
+	int native_flags = xattr_linux_set_flags(options);
 
+	if (!name)
+		return -EFAULT;
 	if (pos != 0)
 		return -ERANGE;
-
-	char linux_name[XATTR_LINUX_NAME_MAX];
+	if (native_flags < 0)
+		return -EINVAL;
 	if (xattr_linux_name(name, linux_name, sizeof(linux_name)) != 0)
 		return -ENAMETOOLONG;
 
 #ifdef EUNION
-	// E-UNION: copy up a lower-only object and set the xattr on a fresh fd on the
-	// upper copy, never the shared template. (Marker-namespace isolation for the
-	// path-based setxattr/removexattr is handled separately under .5.)
-	int wfd = vchroot_fd_for_meta_write(fd);
-	if (wfd < 0)
-		return errno_linux_to_bsd(wfd);
-	ret = LINUX_SYSCALL(__NR_fsetxattr, wfd, linux_name, value, size);
-	if (wfd != fd)
-		LINUX_SYSCALL(__NR_close, wfd);
-#else
-	ret = LINUX_SYSCALL(__NR_fsetxattr, fd, linux_name, value, size);
-#endif
-
+	if (vchroot_xattr_is_marker(linux_name))
+		return -EPERM;
+	struct eunion_fd_mutation tx = {0};
+	int effect_fd;
+	ret = vchroot_fd_mutation_prepare(&tx, fd, EUNION_INTENT_METADATA_WRITE, &effect_fd);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
-
-	return ret;
+	ret = LINUX_SYSCALL(__NR_fsetxattr, effect_fd, linux_name, value, size, native_flags);
+	int finished = vchroot_fd_mutation_finish(&tx, ret);
+	if (finished < 0)
+		ret = finished;
+#else
+	ret = LINUX_SYSCALL(__NR_fsetxattr, fd, linux_name, value, size, native_flags);
+#endif
+	return xattr_native_result(ret);
 }

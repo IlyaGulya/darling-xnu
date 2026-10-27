@@ -12,6 +12,9 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/common/guarded/table.h>
+#ifdef EUNION
+#include <darling/emulation/linux_premigration/vchroot_expand.h>
+#endif
 
 #ifndef O_NOFOLLOW
 #   define O_NOFOLLOW 0x0100
@@ -121,11 +124,23 @@ long sys_fcntl_nocancel(int fd, int cmd, long arg)
 			if (linux_cmd == -1)
 				return -EINVAL;
 	}
+#ifdef EUNION
+	struct eunion_fd_duplicate duplicate;
+	if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
+		duplicate = (struct eunion_fd_duplicate){0};
+		ret = vchroot_fd_duplicate_prepare(&duplicate, fd, -1);
+		if (ret < 0) return errno_linux_to_bsd(ret);
+	}
+#endif
 
 #ifdef __NR_fcntl64
 	ret = LINUX_SYSCALL(__NR_fcntl64, fd, linux_cmd, arg);
 #else
 	ret = LINUX_SYSCALL(__NR_fcntl, fd, linux_cmd, arg);
+#endif
+#ifdef EUNION
+	if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
+		vchroot_fd_duplicate_finish(&duplicate, ret);
 #endif
 	if (ret < 0)
 	{

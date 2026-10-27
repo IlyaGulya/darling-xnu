@@ -13,62 +13,36 @@
 
 long sys_mkdirat(int fd, const char* path, unsigned int mode)
 {
-	int ret;
-	struct vchroot_expand_args vc;
-
 	if (!path)
 		return -EFAULT;
-
+	struct vchroot_expand_args vc;
+	size_t length = strnlen(path, sizeof(vc.path));
+	if (length == sizeof(vc.path))
+		return -ENAMETOOLONG;
+	memcpy(vc.path, path, length + 1);
 	vc.flags = 0;
 	vc.dfd = atfd(fd);
-
+	int ret;
 #ifdef EUNION
-	// copy up the parent dir (so the new dir lands in the upper layer, not the
-	// shared template) and clear any whiteout at the new name (mkdir over a
-	// previously-deleted name resurrects it).
-	int prepared_create_path = 0;
-	char guest_path[4096];
-	int union_path = vchroot_canonical_guest_create_path(vc.dfd, path,
-		guest_path, sizeof(guest_path));
-	if (union_path < 0)
-		return errno_linux_to_bsd(union_path);
-	if (union_path == 0) {
-		int wr = vchroot_prepare_create_path(guest_path, vc.path, sizeof(vc.path), 1);
-		if (wr < 0)
-			return errno_linux_to_bsd(wr);
-		prepared_create_path = wr > 0;
-	}
-#endif
-
-#ifdef EUNION
-	if (!prepared_create_path) {
-#endif
-		strcpy(vc.path, path);
-
-		ret = vchroot_expand(&vc);
-		if (ret < 0)
-			return errno_linux_to_bsd(ret);
-#ifdef EUNION
-	}
-#endif
-
-	ret = LINUX_SYSCALL(__NR_mkdirat, vc.dfd, vc.path, mode);
-
+	struct eunion_mutation mutation = {0};
+	mutation.flags = EUNION_MUTATION_DIRECTORY;
+	enum eunion_effect effect;
+	ret = vchroot_mutation_plan(&mutation, &vc, EUNION_INTENT_CREATE_EXCLUSIVE);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
-
-#ifdef EUNION
-	// If the new dir shadows a LOWER directory (delete-recreate of a populated
-	// dir), mark it opaque so the stale lower children are not re-merged. Only
-	// meaningful for an absolute guest path; best-effort (a failed opaque-set does
-	// not undo the successful mkdir, but the dir would then leak lower content --
-	// so surface the error to the caller).
-	if (union_path == 0) {
-		int op = vchroot_post_mkdir(guest_path);
-		if (op < 0)
-			return errno_linux_to_bsd(op);
-	}
+	ret = vchroot_mutation_prepare(&mutation, &vc, &effect);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	ret = effect == EUNION_EFFECT_NATIVE_REQUIRED
+		? LINUX_SYSCALL(__NR_mkdirat, vc.dfd, vc.path, mode) : 0;
+	int finished = vchroot_mutation_finish(&mutation, ret);
+	if (finished < 0)
+		return errno_linux_to_bsd(finished);
+#else
+	ret = vchroot_expand(&vc);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	ret = LINUX_SYSCALL(__NR_mkdirat, vc.dfd, vc.path, mode);
 #endif
-
-	return 0;
+	return ret < 0 ? errno_linux_to_bsd(ret) : ret;
 }

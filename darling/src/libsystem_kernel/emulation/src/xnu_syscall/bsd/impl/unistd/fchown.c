@@ -10,9 +10,10 @@ long sys_fchown(int fd, int uid, int gid)
 	int ret;
 	int wfd = fd;
 #ifdef EUNION
-	wfd = vchroot_fd_for_meta_write(fd);
-	if (wfd < 0)
-		return errno_linux_to_bsd(wfd);
+	struct eunion_fd_mutation mutation = {0};
+	ret = vchroot_fd_mutation_prepare(&mutation, fd, EUNION_INTENT_METADATA_WRITE, &wfd);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
 #endif
 
 #ifdef __NR_fchown32
@@ -20,7 +21,10 @@ long sys_fchown(int fd, int uid, int gid)
 #else
 	ret = LINUX_SYSCALL3(__NR_fchown, wfd, uid, gid);
 #endif
-	if (wfd != fd)
-		LINUX_SYSCALL(__NR_close, wfd);
+#ifdef EUNION
+	int finished = vchroot_fd_mutation_finish(&mutation, ret);
+	if (finished < 0)
+		ret = finished;
+#endif
 	return ret < 0 ? errno_linux_to_bsd(ret) : ret;
 }

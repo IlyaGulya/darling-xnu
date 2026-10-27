@@ -16,19 +16,20 @@ long sys_dup(int fd)
 	int ret;
 	if (guard_table_check(fd, guard_flag_prevent_close))
 		return -EBADF;
+#ifdef EUNION
+	struct eunion_fd_duplicate duplicate = {0};
+	ret = vchroot_fd_duplicate_prepare(&duplicate, fd, -1);
+	if (ret < 0) return errno_linux_to_bsd(ret);
+#endif
 
 	ret = LINUX_SYSCALL1(__NR_dup, fd);
+#ifdef EUNION
+	vchroot_fd_duplicate_finish(&duplicate, ret);
+#endif
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else
 	{
-	#ifdef EUNION
-		int state_ret = vchroot_dir_dup(fd, ret);
-		if (state_ret < 0) {
-			LINUX_SYSCALL1(__NR_close, ret);
-			return errno_linux_to_bsd(state_ret);
-		}
-	#endif
 		if (kqueue_dup)
 			kqueue_dup(fd, ret);
 	}

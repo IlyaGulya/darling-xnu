@@ -18,6 +18,7 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/common/guarded/table.h>
+#include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/linux_premigration/resources/dserver-ring.h>
 
 #include <darlingserver/rpc.h>
@@ -46,6 +47,11 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 {
 	int ret;
 	int wdfd = get_perthread_wd();
+#ifdef EUNION
+	struct eunion_fork_scope namespace_scope = { .capability = -1 };
+	int namespace_status = vchroot_namespace_prefork_prepare(&namespace_scope);
+	if (namespace_status < 0) return errno_linux_to_bsd(namespace_status);
+#endif
 	// The emulation's bookkeeping locks are real now, so neither side may inherit one held. Acquire before
 	// the loader prepares and before the raw fork; release below on every path.
 	darling_audit_bookkeeping_prefork_prepare();
@@ -70,6 +76,9 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 #endif
 	}
 	if (ret != 0) {
+#ifdef EUNION
+		vchroot_namespace_postfork_unlock(&namespace_scope, 0);
+#endif
 		__mldr_postfork_parent();
 		darling_workq_bookkeeping_prefork_release();
 		darling_savedref_bookkeeping_prefork_release();
@@ -81,6 +90,9 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 	{
 		// in the child
 
+#ifdef EUNION
+		vchroot_namespace_postfork_unlock(&namespace_scope, 1);
+#endif
 		__mldr_postfork_child();
 		// The child is single-threaded here, so releasing the locks it inherited is correct and required.
 		darling_workq_bookkeeping_prefork_release();
@@ -214,6 +226,11 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 
 		__dserver_close_process_lifetime_pipe(newReadFd);
 	}
+#ifdef EUNION
+	/* Both branches have released/reset every inherited authority before an
+	 * application handler can observe descriptors or child transport state. */
+	vchroot_namespace_postfork_release(&namespace_scope);
+#endif
 
 	return ret;
 }

@@ -18,16 +18,17 @@ long sys_fchmod_extended(int fd, int uid, int gid, int mode, void* xsec)
 	}
 
 #ifdef EUNION
-	// E-UNION: copy up a lower-only object and apply chmod+chown to a fresh fd on
-	// the upper copy, never the shared template. Both ops target the same fd.
-	int wfd = vchroot_fd_for_meta_write(fd);
-	if (wfd < 0)
-		return errno_linux_to_bsd(wfd);
+	struct eunion_fd_mutation mutation = {0};
+	int wfd;
+	ret = vchroot_fd_mutation_prepare(&mutation, fd, EUNION_INTENT_METADATA_WRITE, &wfd);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
 	ret = LINUX_SYSCALL2(__NR_fchmod, wfd, mode);
 	if (ret >= 0)
 		ret = LINUX_SYSCALL(__NR_fchown, wfd, uid, gid);
-	if (wfd != fd)
-		LINUX_SYSCALL(__NR_close, wfd);
+	int finished = vchroot_fd_mutation_finish(&mutation, ret);
+	if (finished < 0)
+		ret = finished;
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 	return ret;

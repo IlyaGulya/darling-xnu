@@ -1,6 +1,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/mknod.h>
 
 #include <sys/errno.h>
+#include <string.h>
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -18,27 +19,36 @@ long sys_mknod(const char* path, int mode, int dev)
 	if (!path)
 		return -EFAULT;
 
+	size_t length = strnlen(path, sizeof(vc.path));
+	if (length == sizeof(vc.path))
+		return -ENAMETOOLONG;
+	memcpy(vc.path, path, length + 1);
 #ifdef EUNION
-	// copy up the parent dir (so the node lands in the upper layer, not the
-	// shared template) and clear any whiteout at the new name.
-	if (path[0] == '/') {
-		int wr = vchroot_prepare_create(path);
-		if (wr < 0)
-			return errno_linux_to_bsd(wr);
-	}
-#endif
-
-	strcpy(vc.path, path);
-
+	struct eunion_mutation mutation = {0};
+	enum eunion_effect effect;
+	ret = vchroot_mutation_plan(&mutation, &vc, EUNION_INTENT_CREATE_EXCLUSIVE);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	ret = vchroot_mutation_prepare(&mutation, &vc, &effect);
+#else
 	ret = vchroot_expand(&vc);
+#endif
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+#ifdef EUNION
+	if (effect == EUNION_EFFECT_NATIVE_REQUIRED)
+#endif
 	#if defined(__NR_mknod)
 		ret = LINUX_SYSCALL(__NR_mknod, vc.path, mode, dev);
 	#else
 		ret = LINUX_SYSCALL(__NR_mknodat, LINUX_AT_FDCWD, vc.path, mode, dev);
 	#endif
+#ifdef EUNION
+	int finished = vchroot_mutation_finish(&mutation, ret);
+	if (finished < 0)
+		return errno_linux_to_bsd(finished);
+#endif
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 

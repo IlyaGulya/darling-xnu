@@ -54,6 +54,10 @@ int __dserver_process_socket(void);
 void __dserver_close_socket(int socket);
 int __dserver_adopt_ring_fd(int fd);
 void __dserver_release_ring_fd(int fd);
+// Negative Linux errno on failure; only successful adopt consumes the source.
+// DSERVER_UNION_FD_KEEP_ON_FORK retains a protected pin in the fork child.
+int __dserver_adopt_union_fd(int fd, unsigned flags);
+int __dserver_release_union_fd(int fd);
 // perf#28 (ONE doorbell): consume the wake fd the server just sent (a dup of its single doorbell) and
 // return the canonical process-wide doorbell fd, closing the received dup when one is already held.
 int __dserver_ring_doorbell(int fd);

@@ -1,5 +1,6 @@
 #include <sys/errno.h>
 #include <stddef.h>
+#include <string.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -7,22 +8,15 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
-extern char *strcpy(char *dest, const char *src);
 extern int do_linux_fchmodat(int fd, const char* path, int mode, int flag);
 
 #define ATTR_BIT_MAP_COUNT 5
 
-#define ATTR_CMN_CRTIME 0x200
 #define ATTR_CMN_MODTIME 0x400
-#define ATTR_CMN_CHGTIME 0x800
 #define ATTR_CMN_ACCTIME 0x1000
 #define ATTR_CMN_ACCESSMASK 0x20000
 
 #define COMMON_SUPPORTED (ATTR_CMN_MODTIME|ATTR_CMN_ACCTIME|ATTR_CMN_ACCESSMASK)
-#define VOLUME_SUPPORTED 0
-#define DIR_SUPPORTED 0
-#define FILE_SUPPORTED 0
-#define FORK_SUPPORTED 0
 
 #define FSOPT_NOFOLLOW 1
 
@@ -43,101 +37,115 @@ const char* path,
 
 struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, unsigned long options)
 {
-	int rv;
-	char* next;
-	int linux_at_flag = 0;
-
-	if (options & FSOPT_NOFOLLOW)
-		linux_at_flag |= LINUX_AT_SYMLINK_NOFOLLOW;
-
 	if (!alist)
 		return -EFAULT;
-
 #if HAS_PATH
 	if (!path)
 		return -EFAULT;
+#endif
+	if (alist->bitmapcount < ATTR_BIT_MAP_COUNT ||
+		(alist->commonattr & ~COMMON_SUPPORTED) ||
+		alist->volattr || alist->dirattr || alist->fileattr || alist->forkattr)
+		return -EINVAL;
+	size_t required = 0;
+	if (alist->commonattr & ATTR_CMN_MODTIME)
+		required += sizeof(struct timespec);
+	if (alist->commonattr & ATTR_CMN_ACCTIME)
+		required += sizeof(struct timespec);
+	if (alist->commonattr & ATTR_CMN_ACCESSMASK)
+		required += sizeof(int);
+	if (bufferSize < required)
+		return -EINVAL;
+	if (required && !attributeBuffer)
+		return -EFAULT;
+	if (!required)
+		return 0;
+	struct timespec times[2] = {
+		{0, LINUX_UTIME_OMIT}, {0, LINUX_UTIME_OMIT}
+	};
+	char* next = attributeBuffer;
+	if (alist->commonattr & ATTR_CMN_MODTIME) {
+		memcpy(&times[1], next, sizeof(times[1]));
+		next += sizeof(times[1]);
+	}
+	if (alist->commonattr & ATTR_CMN_ACCTIME) {
+		memcpy(&times[0], next, sizeof(times[0]));
+		next += sizeof(times[0]);
+	}
+	for (int i = 0; i < 2; i++)
+		if (times[i].tv_nsec != LINUX_UTIME_OMIT &&
+			(times[i].tv_nsec < 0 || times[i].tv_nsec >= 1000000000))
+			return -EINVAL;
+	int perms = 0;
+	if (alist->commonattr & ATTR_CMN_ACCESSMASK)
+		memcpy(&perms, next, sizeof(perms));
 
+	int rv, effect_fd = fd;
+#if HAS_PATH
+	int linux_at_flag = (options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0;
 	struct vchroot_expand_args vc;
+	size_t length = strnlen(path, sizeof(vc.path));
+	if (length == sizeof(vc.path))
+		return -ENAMETOOLONG;
+	memcpy(vc.path, path, length + 1);
 	vc.flags = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
 	vc.dfd = atfd(fd);
-
-	strcpy(vc.path, path);
-	rv = vchroot_expand(&vc);
-	
+#ifdef EUNION
+	struct eunion_mutation mutation = {0};
+	enum eunion_effect effect;
+	rv = vchroot_mutation_plan(&mutation, &vc, EUNION_INTENT_METADATA_WRITE);
 	if (rv < 0)
-		return rv;
-#endif
-
-	if (alist->bitmapcount < ATTR_BIT_MAP_COUNT)
-		return -EINVAL;
-
-	if ((alist->commonattr & COMMON_SUPPORTED) != alist->commonattr)
-		return -EINVAL;
-	if ((alist->volattr & VOLUME_SUPPORTED) != alist->volattr)
-		return -EINVAL;
-	if ((alist->dirattr & DIR_SUPPORTED) != alist->dirattr)
-		return -EINVAL;
-	if ((alist->fileattr & FILE_SUPPORTED) != alist->fileattr)
-		return -EINVAL;
-	if ((alist->forkattr & FORK_SUPPORTED) != alist->forkattr)
-		return -EINVAL;
-
-	next = (char*) attributeBuffer;
-
-	if (alist->commonattr & ATTR_CMN_CRTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		next += sizeof(struct timespec);
-	}
-    if (alist->commonattr & ATTR_CMN_MODTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		struct timespec times[2] = {
-			{ LINUX_UTIME_OMIT, LINUX_UTIME_OMIT },
-			*ts
-		};
-#if HAS_PATH
-		rv = LINUX_SYSCALL(__NR_utimensat, LINUX_AT_FDCWD, vc.path, times, linux_at_flag);
+		return errno_linux_to_bsd(rv);
+	rv = vchroot_mutation_prepare(&mutation, &vc, &effect);
+	if (rv < 0)
+		return errno_linux_to_bsd(rv);
+	effect_fd = mutation.target_fd;
+	linux_at_flag = (mutation.flags & EUNION_MUTATION_PINNED_PATH) ? 0 : LINUX_AT_SYMLINK_NOFOLLOW;
 #else
-		rv = LINUX_SYSCALL(__NR_utimensat, fd, 0, times, linux_at_flag);
+	rv = vchroot_expand(&vc);
+	if (rv < 0)
+		return errno_linux_to_bsd(rv);
+	effect_fd = -1;
 #endif
-		if (rv < 0)
-			return errno_linux_to_bsd(rv);
-		next += sizeof(struct timespec);
-	}
-	if (alist->commonattr & ATTR_CMN_CHGTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		next += sizeof(struct timespec);
-	}
-	if (alist->commonattr & ATTR_CMN_ACCTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		struct timespec times[2] = {
-			*ts,
-			{ LINUX_UTIME_OMIT, LINUX_UTIME_OMIT }
-		};
-#if HAS_PATH
-		rv = LINUX_SYSCALL(__NR_utimensat, LINUX_AT_FDCWD, vc.path, times, linux_at_flag);
 #else
-		rv = LINUX_SYSCALL(__NR_utimensat, fd, 0, times, linux_at_flag);
+#ifdef EUNION
+	struct eunion_fd_mutation mutation = {0};
+	rv = vchroot_fd_mutation_prepare(&mutation, fd, EUNION_INTENT_METADATA_WRITE, &effect_fd);
+	if (rv < 0)
+		return errno_linux_to_bsd(rv);
 #endif
-		if (rv < 0)
-			return errno_linux_to_bsd(rv);
-		next += sizeof(struct timespec);
-	}
-    if (alist->commonattr & ATTR_CMN_ACCESSMASK)
-	{
-		int perms = *((int*) next);
+#endif
+	rv = 0;
+#if HAS_PATH && defined(EUNION)
+	if (effect == EUNION_EFFECT_COMPLETE)
+		goto finish;
+#endif
+	if (alist->commonattr & (ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME)) {
+		if (effect_fd >= 0)
+			rv = LINUX_SYSCALL(__NR_utimensat, effect_fd, 0, times, 0);
 #if HAS_PATH
-		rv = do_linux_fchmodat(LINUX_AT_FDCWD, vc.path, perms, linux_at_flag);
-#else
-		rv = LINUX_SYSCALL(__NR_fchmod, fd, perms);
+		else
+			rv = LINUX_SYSCALL(__NR_utimensat, vc.dfd, vc.path, times, linux_at_flag);
 #endif
-		if (rv < 0)
-			return errno_linux_to_bsd(rv);
-		next += 4;
 	}
-
-	return 0;
+	if (rv >= 0 && (alist->commonattr & ATTR_CMN_ACCESSMASK)) {
+		if (effect_fd >= 0)
+			rv = LINUX_SYSCALL(__NR_fchmod, effect_fd, perms);
+#if HAS_PATH
+		else
+			rv = do_linux_fchmodat(vc.dfd, vc.path, perms, linux_at_flag);
+#endif
+	}
+#ifdef EUNION
+#if HAS_PATH
+finish:
+	;
+	int finished = vchroot_mutation_finish(&mutation, rv);
+#else
+	int finished = vchroot_fd_mutation_finish(&mutation, rv);
+#endif
+	if (finished < 0)
+		return errno_linux_to_bsd(finished);
+#endif
+	return rv < 0 ? errno_linux_to_bsd(rv) : rv;
 }

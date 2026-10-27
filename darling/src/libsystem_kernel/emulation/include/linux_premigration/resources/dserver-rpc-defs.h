@@ -370,10 +370,21 @@ __attribute__((format(printf, 1, 2)))
 void __dserver_rpc_hooks_printf(const char* format, ...);
 #define dserver_rpc_hooks_printf __dserver_rpc_hooks_printf
 
-#define dserver_rpc_hooks_atomic_save_t sigset_t
+#define dserver_rpc_hooks_atomic_save_t signal_atomic_mask_t
 
-#define dserver_rpc_hooks_atomic_begin signal_atomic_begin
-#define dserver_rpc_hooks_atomic_end signal_atomic_end
+/* Generated RPC callbacks are infallible. Trap directly on mask failure
+ * without entering logging, signal delivery, or another transport operation. */
+static void dserver_rpc_hooks_atomic_begin(dserver_rpc_hooks_atomic_save_t* saved) {
+	if (signal_atomic_begin(saved) < 0) {
+		__builtin_trap();
+	}
+}
+
+static void dserver_rpc_hooks_atomic_end(dserver_rpc_hooks_atomic_save_t* saved) {
+	if (signal_atomic_end(saved) < 0) {
+		__builtin_trap();
+	}
+}
 
 #define dserver_rpc_hooks_get_interrupt_status() (-LINUX_EINTR)
 

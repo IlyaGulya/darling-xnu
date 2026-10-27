@@ -1,6 +1,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
 
 #include <sys/fcntl.h>
+#include <sys/errno.h>
 #include <string.h>
 
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
@@ -171,64 +172,45 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
 	}
 
 	struct vchroot_expand_args vc;
-	int use_upper_path = 0;
-
-#ifdef EUNION
-	// E-UNION: if this open writes/creates/truncates, materialize the target in
-	// the writable upper layer BEFORE expand so the real syscall never mutates the
-	// shared read-only template. Handles BOTH absolute paths and dirfd-relative
-	// paths (openat into a lower-only dir): prepare_write_at resolves the dirfd to
-	// a guest path and joins the relative target. (Read-only opens are left alone.)
-	int union_path = 1;
-	char guest_path[4096];
-	char upper_path[4096];
-	int mutating = ((flags & 0x3) == BSD_O_WRONLY || (flags & 0x3) == BSD_O_RDWR ||
-		(flags & BSD_O_CREAT) || (flags & BSD_O_TRUNC));
-	if (mutating || filename[0] != '/') {
-	union_path = (flags & BSD_O_CREAT)
-		? vchroot_canonical_guest_create_path(atfd(fd), filename,
-			guest_path, sizeof(guest_path))
-		: vchroot_canonical_guest_path(atfd(fd), filename,
-		guest_path, sizeof(guest_path));
-		if (union_path < 0)
-			return errno_linux_to_bsd(union_path);
-	}
-	if (union_path == 0 && mutating) {
-		int wr;
-		if (flags & BSD_O_CREAT) {
-			wr = vchroot_prepare_create_path(guest_path, upper_path,
-				sizeof(upper_path), flags & O_EXCL);
-			if (wr > 0) {
-				strcpy(vc.path, upper_path);
-				vc.dfd = LINUX_AT_FDCWD;
-				use_upper_path = 1;
-			}
-		} else {
-			wr = vchroot_prepare_write(guest_path);
-		}
-		if (wr < 0)
-			return errno_linux_to_bsd(wr);
-	}
-#endif
-
-	vc.flags = (flags & BSD_O_SYMLINK || flags & BSD_O_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+	size_t length = strnlen(filename, sizeof(vc.path));
+	if (length == sizeof(vc.path))
+		return -ENAMETOOLONG;
+	memcpy(vc.path, filename, length + 1);
+	vc.flags = (flags & (BSD_O_SYMLINK | BSD_O_NOFOLLOW)) ||
+		((flags & BSD_O_CREAT) && (flags & BSD_O_EXCL)) ? 0 : VCHROOT_FOLLOW;
 	vc.dfd = atfd(fd);
-
-	if (!use_upper_path) {
 #ifdef EUNION
-		if (union_path == 0) {
-			strcpy(vc.path, guest_path);
-			vc.dfd = LINUX_AT_FDCWD;
-		} else
-#endif
-			strcpy(vc.path, filename);
-		ret = vchroot_expand(&vc);
-	} else {
-		ret = 0;
-	}
-	if (ret < 0) {
+	int mutating = ((flags & 3) == BSD_O_WRONLY || (flags & 3) == BSD_O_RDWR ||
+		(flags & (BSD_O_CREAT | BSD_O_TRUNC)));
+	struct eunion_mutation mutation = {0};
+	mutation.flags = EUNION_MUTATION_OPEN;
+	enum eunion_effect effect;
+	/* O_SYMLINK requests a handle to the symlink itself, rather than ELOOP. */
+	if ((flags & BSD_O_NOFOLLOW) && !(flags & BSD_O_SYMLINK))
+		mutation.flags |= EUNION_MUTATION_OPEN_NOFOLLOW;
+	if (flags & BSD_O_DIRECTORY)
+		mutation.flags |= EUNION_MUTATION_OPEN_DIRECTORY;
+	enum eunion_intent intent = !mutating ? EUNION_INTENT_READ_OPEN
+		: !(flags & BSD_O_CREAT) ? EUNION_INTENT_CONTENT_WRITE
+		: (flags & BSD_O_EXCL) ? EUNION_INTENT_CREATE_EXCLUSIVE : EUNION_INTENT_CREATE;
+	ret = vchroot_mutation_plan(&mutation, &vc, intent);
+	if (ret < 0)
 		return errno_linux_to_bsd(ret);
-	}
+	ret = vchroot_mutation_prepare(&mutation, &vc, &effect);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	/* Only the planner's captured non-symlink inode may be followed through
+	 * a procfs magic link. Managed namespace leaves stay nofollow; unmanaged
+	 * read-only opens retain their original native flag semantics. */
+	if (mutation.flags & EUNION_MUTATION_PINNED_PATH)
+		linux_flags &= ~LINUX_O_NOFOLLOW;
+	else if (mutation.managed || mutating)
+		linux_flags |= LINUX_O_NOFOLLOW;
+#else
+	ret = vchroot_expand(&vc);
+#endif
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
 
 	// when we're given O_SYMLINK, `oflags_bsd_to_linux` translates it into
 	// O_NOFOLLOW and O_PATH
@@ -238,7 +220,17 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
 	// that for other syscalls, we either have to check for this and use an
 	// `l` variant (e.g. `llistxattr` instead of `listxatrr`) or we're screwed
 
+#ifdef EUNION
+	ret = effect == EUNION_EFFECT_NATIVE_REQUIRED
+		? LINUX_SYSCALL(__NR_openat, vc.dfd, vc.path, linux_flags, mode) : -EIO;
+	/* Finish registers successful opens or closes them on commit failure,
+	 * before releasing namespace authority and restoring signal delivery. */
+	int finished = vchroot_mutation_finish(&mutation, ret);
+	if (finished < 0)
+		return errno_linux_to_bsd(finished);
+#else
 	ret = LINUX_SYSCALL(__NR_openat, vc.dfd, vc.path, linux_flags, mode);
+#endif
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 

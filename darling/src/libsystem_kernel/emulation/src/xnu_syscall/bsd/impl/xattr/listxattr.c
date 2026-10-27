@@ -10,74 +10,42 @@
 #include <darling/emulation/xattr_names.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 
-#define XATTR_NOFOLLOW	1
-
 long sys_listxattr(const char* path, char* namebuf, unsigned long size, int options)
 {
-	int ret;
 	struct vchroot_expand_args vc;
+	long ret;
 
-	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
-	vc.dfd = get_perthread_wd();
-
-	if (!path)
+	if (!path || (size != 0 && !namebuf))
 		return -EFAULT;
-
+	if (options & ~XATTR_GUEST_NOFOLLOW)
+		return -EINVAL;
+	if (strlen(path) >= sizeof(vc.path))
+		return -ENAMETOOLONG;
+	vc.flags = (options & XATTR_GUEST_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+	vc.dfd = get_perthread_wd();
 	strcpy(vc.path, path);
-
 	ret = vchroot_expand(&vc);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-#ifdef EUNION
-	// E-UNION: the baseline issued the host syscall against the UN-expanded `path`
-	// (it expanded then ignored the result -- a latent bug). Under the union we
-	// must list the resolved object, so use vc.path.
-	if (options & XATTR_NOFOLLOW)
-		ret = LINUX_SYSCALL(__NR_llistxattr, vc.path, namebuf, size);
-	else
-		ret = LINUX_SYSCALL(__NR_listxattr, vc.path, namebuf, size);
-
+	/* Resolve once; never follow a host replacement after guest resolution. */
+	ret = LINUX_SYSCALL(__NR_llistxattr, vc.path, NULL, 0);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
-
-	// Marker isolation: the union's overlay-private markers (user.union.*) must
-	// not leak into the guest's attribute listing. The kernel returns a
-	// NUL-separated list of names totalling `ret` bytes; compact it in place,
-	// dropping every name in the reserved namespace and shrinking the byte count.
-	// (When size==0 the kernel returns the buffer size needed and writes no names;
-	// there is nothing to filter, and we leave that probe value unchanged -- a
-	// mild over-estimate by the markers' length, which the spec permits.)
-	if (size != 0 && ret > 0)
-	{
-		int in = 0, out = 0;
-		while (in < ret)
-		{
-			const char* nm = namebuf + in;
-			int nlen = 0;
-			while (in + nlen < ret && nm[nlen] != '\0')
-				nlen++;
-			(void)nlen;
-			char guest[XATTR_LINUX_NAME_MAX];
-			if (xattr_guest_name(nm, guest, sizeof(guest)) == 0)
-			{
-				int glen = (int)strlen(guest) + 1;
-				memmove(namebuf + out, guest, glen);
-				out += glen;
-			}
-			in += nlen + 1;
-		}
-		ret = out;
-	}
-#else
-	if (options & XATTR_NOFOLLOW)
-		ret = LINUX_SYSCALL(__NR_llistxattr, path, namebuf, size);
-	else
-		ret = LINUX_SYSCALL(__NR_listxattr, path, namebuf, size);
-
+	if (ret == 0)
+		return 0;
+	/* Linux limits the aggregate native listing to 64 KiB. */
+	if (ret > 65536)
+		return -E2BIG;
+	size_t capacity = (size_t)ret;
+	char* native = size >= capacity ? namebuf : __builtin_alloca(capacity);
+	ret = LINUX_SYSCALL(__NR_llistxattr, vc.path, native, capacity);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
-#endif
-
+	ret = xattr_guest_list(native, (size_t)ret, namebuf, size);
+	if (ret == -1)
+		return -ERANGE;
+	if (ret == -2)
+		return -EIO;
 	return ret;
 }

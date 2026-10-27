@@ -38,11 +38,10 @@ long sys_close_nocancel(int fd)
 	}
 
 #ifdef EUNION
-	// release any per-fd directory-merge state before the fd number is recycled
-	vchroot_dir_closed(fd);
-#endif
-
+	ret = vchroot_fd_close(fd);
+#else
 	ret = LINUX_SYSCALL1(__NR_close, fd);
+#endif
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else if (kqueue_closed_fd)
@@ -56,10 +55,10 @@ long close_internal(int fd)
 	int ret;
 
 #ifdef EUNION
-	vchroot_dir_closed(fd);
-#endif
-
+	ret = vchroot_fd_close(fd);
+#else
 	ret = LINUX_SYSCALL1(__NR_close, fd);
+#endif
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 

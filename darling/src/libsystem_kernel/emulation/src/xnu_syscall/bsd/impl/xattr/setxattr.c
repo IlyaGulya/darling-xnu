@@ -10,61 +10,61 @@
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
-#define XATTR_NOFOLLOW	1
-
 long sys_setxattr(const char* path, const char* name, const void* value,
 		unsigned long size, unsigned int pos, int options)
 {
-	int ret;
+	long ret;
+	char linux_name[XATTR_LINUX_NAME_MAX];
+	struct vchroot_expand_args vc;
+	int native_flags = xattr_linux_set_flags(options);
 
+	if (!name || !path)
+		return -EFAULT;
 	if (pos != 0)
 		return -ERANGE;
-
-	char linux_name[XATTR_LINUX_NAME_MAX];
+	if (native_flags < 0)
+		return -EINVAL;
 	if (xattr_linux_name(name, linux_name, sizeof(linux_name)) != 0)
 		return -ENAMETOOLONG;
-
 #ifdef EUNION
-	// E-UNION xattr policy:
-	//  (1) marker isolation: the guest must not forge a union-private marker
-	//      (user.union.*) -- doing so could fabricate a whiteout/opaque and
-	//      resurrect a deleted name or unhide a lower subtree. Reject with EPERM.
-	//  (2) the baseline path was never expanded (a pre-EUNION bug: the raw guest
-	//      path was handed to the host syscall). Expand it through vchroot, AND
-	//      copy up a lower-only target first so the setxattr lands on the WRITABLE
-	//      upper copy and never mutates the shared read-only template.
-	if (vchroot_xattr_is_marker(name))
+	if (vchroot_xattr_is_marker(linux_name))
 		return -EPERM;
-
-	int wr = vchroot_prepare_write(path);
-	if (wr < 0)
-		return errno_linux_to_bsd(wr);
-
-	struct vchroot_expand_args vc;
-	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+#endif
+	if (strlen(path) >= sizeof(vc.path))
+		return -ENAMETOOLONG;
+	vc.flags = (options & XATTR_GUEST_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
 	vc.dfd = get_perthread_wd();
 	strcpy(vc.path, path);
+
+#ifdef EUNION
+	struct eunion_mutation tx = {0};
+	enum eunion_effect effect;
+	ret = vchroot_mutation_plan(&tx, &vc, EUNION_INTENT_METADATA_WRITE);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	ret = vchroot_mutation_prepare(&tx, &vc, &effect);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	if (effect == EUNION_EFFECT_NATIVE_REQUIRED)
+	{
+		if (tx.target_fd >= 0)
+			ret = LINUX_SYSCALL(__NR_fsetxattr, tx.target_fd, linux_name, value, size, native_flags);
+		else if (tx.flags & EUNION_MUTATION_PINNED_PATH)
+			/* Follow only the retained procfs inode, not a guest symlink. */
+			ret = LINUX_SYSCALL(__NR_setxattr, vc.path, linux_name, value, size, native_flags);
+		else
+			ret = LINUX_SYSCALL(__NR_lsetxattr, vc.path, linux_name, value, size, native_flags);
+	}
+	else
+		ret = effect == EUNION_EFFECT_COMPLETE ? 0 : -EIO;
+	int finished = vchroot_mutation_finish(&tx, ret);
+	if (finished < 0)
+		ret = finished;
+#else
 	ret = vchroot_expand(&vc);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
-
-	if (options & XATTR_NOFOLLOW)
-		ret = LINUX_SYSCALL(__NR_lsetxattr, vc.path, linux_name, value, size);
-	else
-		ret = LINUX_SYSCALL(__NR_setxattr, vc.path, linux_name, value, size);
-#else
-	if (options & XATTR_NOFOLLOW)
-	{
-		ret = LINUX_SYSCALL(__NR_lsetxattr, path, linux_name, value, size);
-	}
-	else
-	{
-		ret = LINUX_SYSCALL(__NR_setxattr, path, linux_name, value, size);
-	}
+	ret = LINUX_SYSCALL(__NR_lsetxattr, vc.path, linux_name, value, size, native_flags);
 #endif
-
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	return ret;
+	return xattr_native_result(ret);
 }

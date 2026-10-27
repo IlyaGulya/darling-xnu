@@ -200,6 +200,14 @@ void __dserver_release_ring_fd(int fd) {
 	}
 }
 
+int __dserver_adopt_union_fd(int fd, unsigned flags) {
+	return elfcalls()->dserver_adopt_union_fd(fd, flags);
+}
+
+int __dserver_release_union_fd(int fd) {
+	return elfcalls()->dserver_release_union_fd(fd);
+}
+
 bool __dserver_fd_is_internal(int fd) {
 	return elfcalls()->dserver_fd_is_internal(fd);
 }

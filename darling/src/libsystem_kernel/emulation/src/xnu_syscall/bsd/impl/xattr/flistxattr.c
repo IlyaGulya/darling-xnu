@@ -1,76 +1,76 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/xattr/flistxattr.h>
 
+#include <sys/errno.h>
 #include <sys/stat.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/fcntl/fcntl.h>
+#include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/stat/common.h>
-#include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/common/simple.h>
-#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xattr_names.h>
 
+#ifndef LINUX_O_PATH
+#define LINUX_O_PATH 0x200000
+#endif
 #ifdef __NR_fstat64
-	#define STAT_CALL __NR_fstat64
+#define XATTR_STAT_CALL __NR_fstat64
 #else
-	#define STAT_CALL __NR_fstat
+#define XATTR_STAT_CALL __NR_fstat
 #endif
-#ifndef MAXPATHLEN
-#	define MAXPATHLEN 1024
-#endif
+
 
 long sys_flistxattr(int fd, char* namebuf, unsigned long size, int options)
 {
-	int ret;
+	long ret;
+	char procfd[64];
+	int symbolic = 0;
 
-	struct linux_stat st;
-	ret = LINUX_SYSCALL(STAT_CALL, fd, &st);
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	if (S_ISLNK(st.st_mode)) {
-		// for links, we need to use `llistxattr`
-		// so translate the fd to a Linux path
-		char buf[64] = {0};
-		char path[4096] = {0};
-		__simple_sprintf(buf, "/proc/self/fd/%d", fd);
-		#if defined(__NR_readlink)
-			ret = LINUX_SYSCALL(__NR_readlink, buf, path, sizeof(path) - 1);
-		#else
-			ret = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, path, sizeof(path) - 1);
-		#endif
-		if (ret < 0)
-			return errno_linux_to_bsd(ret);
-		path[ret] = '\0';
-		ret = LINUX_SYSCALL(__NR_llistxattr, path, namebuf, size);
-	} else {
-		ret = LINUX_SYSCALL(__NR_flistxattr, fd, namebuf, size);
-	}
-
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	if (size != 0 && ret > 0)
+	if (size != 0 && !namebuf)
+		return -EFAULT;
+	if (options & ~XATTR_GUEST_NOFOLLOW)
+		return -EINVAL;
+	ret = LINUX_SYSCALL(__NR_flistxattr, fd, NULL, 0);
+	if (ret == -LINUX_EBADF)
 	{
-		int in = 0, out = 0;
-		while (in < ret)
-		{
-			const char* nm = namebuf + in;
-			int nlen = 0;
-			while (in + nlen < ret && nm[nlen] != '\0')
-				nlen++;
-			char guest[XATTR_LINUX_NAME_MAX];
-			if (xattr_guest_name(nm, guest, sizeof(guest)) == 0)
-			{
-				int glen = (int)strlen(guest) + 1;
-				memmove(namebuf + out, guest, glen);
-				out += glen;
-			}
-			in += nlen + 1;
-		}
-		ret = out;
+		/* O_SYMLINK is O_PATH|O_NOFOLLOW on Linux. A proc-fd magic
+		 * lookup follows the retained inode itself, even after unlink;
+		 * recovering its textual pathname would inspect a replacement. */
+		long flags = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFL, 0);
+		if (flags < 0)
+			return errno_linux_to_bsd(flags);
+		if ((flags & (LINUX_O_PATH | LINUX_O_NOFOLLOW)) !=
+			(LINUX_O_PATH | LINUX_O_NOFOLLOW))
+			return errno_linux_to_bsd(ret);
+		struct linux_stat st;
+		long status = LINUX_SYSCALL(XATTR_STAT_CALL, fd, &st);
+		if (status < 0)
+			return errno_linux_to_bsd(status);
+		if (!S_ISLNK(st.st_mode))
+			return errno_linux_to_bsd(ret);
+		__simple_sprintf(procfd, "/proc/self/fd/%d", fd);
+		symbolic = 1;
+		ret = LINUX_SYSCALL(__NR_listxattr, procfd, NULL, 0);
 	}
-
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	if (ret == 0)
+		return 0;
+	if (ret > 65536)
+		return -E2BIG;
+	size_t capacity = (size_t)ret;
+	char* native = size >= capacity ? namebuf : __builtin_alloca(capacity);
+	ret = symbolic ? LINUX_SYSCALL(__NR_listxattr, procfd, native, capacity) :
+		LINUX_SYSCALL(__NR_flistxattr, fd, native, capacity);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	ret = xattr_guest_list(native, (size_t)ret, namebuf, size);
+	if (ret == -1)
+		return -ERANGE;
+	if (ret == -2)
+		return -EIO;
 	return ret;
 }
