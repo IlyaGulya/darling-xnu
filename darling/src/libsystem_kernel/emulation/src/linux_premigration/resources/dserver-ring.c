@@ -806,7 +806,6 @@ static gr_lane_t* gr_adopt_process_lane(int tid); // defined below; the postfork
 static int gr_fd_courier_socket = GR_FD_COURIER_SOCKET_UNTRIED;
 // perf#30 FD-COURIER diagnostics: counted, never printed from the send path (in-band printing there is a
 // measured boot hazard). They surface in the lane-stats dump at sys_exit.
-static uint32_t gr_plane_attach_seq = 0;
 // perf#30: the two causes the PAGE cannot report. `no_page` are attaches taken before the page exists (the
 // environment-gated diagnostic is silent there, and the page cannot count what it never saw) and
 // `page_ready_fail` are ones where the page existed but its transport was never ready. Kept in the guest and
@@ -1796,8 +1795,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 				int slot = 0;
 				for (int t = 0; t < 2000 && !slot; ++t) {
 					uint32_t expect = DSERVER_PROCESS_CONTROL_IDLE;
-					if (__atomic_compare_exchange_n(&page->request_state, &expect,
-					        DSERVER_PROCESS_CONTROL_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					if (__atomic_compare_exchange_n(&page->request_state, &expect, DSERVER_PROCESS_CONTROL_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 						slot = 1;
 						break;
 					}
@@ -1810,15 +1808,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 					__atomic_add_fetch(&page->attach_route_no_slot, 1u, __ATOMIC_RELAXED);
 					if (diag) { stream_tag(2, "[dring-plane-attach] no-slot tid=%d\n", (int)tid); }
 				} else {
-				/* A PUBLISH THAT WAS NEVER CLAIMED MAY BE PUBLISHED AGAIN (dar-4cp9). MEASURED: the failing attach of
-				 * a run is the [dring-plane-attach] unanswered case with waited_ms=1, i.e. the server never took
-				 * the request at all -- no mutation, nothing to duplicate -- and the thread was then left without
-				 * a lane, which is what a blocking operation later parks on. The label sits before every local
-				 * this block declares, so a retry re-initialises them rather than continuing with stale state. */
-				int attach_publish_attempts = 0;
-			plane_attach_retry:
-				++attach_publish_attempts;
-				uint32_t mine = __atomic_add_fetch(&gr_plane_attach_seq, 1u, __ATOMIC_RELAXED);
+				uint32_t mine = DSERVER_PROCESS_CONTROL_NEXT_SEQ(page);
 				page->reply_state = DSERVER_PROCESS_CONTROL_IDLE;
 				page->request_op = DSERVER_PROCESS_CONTROL_OP_ATTACH_LANE;
 					// perf#30 (directive D1): THREAD IDENTITY travels with every request, including this
@@ -1859,12 +1849,7 @@ static gr_lane_t* gr_attach_lane(int tid) {
 						claimed = 1;
 					}
 					if (++spins < 20000) { continue; }
-					// Bounded even while CLAIMED: ownership transfer means "keep waiting for COMPLETION", not
-					// "wait forever". MEASURED: a 20 s bound here blew the 30 s rootless shellspawn handshake
-					// (`HELLO=0`), so the bound is short enough that a boot cannot be spent in one wait, and the
-					// give-up path is the no-fallback one below (a lane-less thread, counted, never a second
-					// attach).
-					if (waited_ms >= (claimed ? 3000u : 1000u)) { break; }
+					// Keep the envelope alive until the actual attach completes.
 					{
 						uint32_t seen = page->futex;
 						// raw kernel ABI for the futex timeout: {tv_sec, tv_nsec}, 1 ms. This file is
@@ -1878,33 +1863,16 @@ static gr_lane_t* gr_attach_lane(int tid) {
 				__MLDR_PLANE_STEP("J-completed", DSERVER_PROCESS_CONTROL_OP_ATTACH_LANE);
 	uint32_t seenState = __atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE);
 				uint32_t seenSeq = page->reply_seq;
-	{ uint32_t _st = __atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE); if (_st == DSERVER_PROCESS_CONTROL_PENDING) { static const char _m[] = "[release-drops-pending] site=dserver-ring.c:1518\n"; long _a = 1, _d = 2, _s = (long)_m, _n = sizeof(_m) - 1; __asm__ volatile("syscall" : "+a"(_a), "+D"(_d), "+S"(_s), "+d"(_n) : : "rcx", "r11", "memory"); } }
-				__MLDR_PLANE_STEP("K-snapshot", DSERVER_PROCESS_CONTROL_OP_ATTACH_LANE);
-	/* A GIVE-UP MUST NOT TAKE BACK A SLOT THE SERVER OWNS (dar-b5pe), AND IT MUST STILL RETURN A SPENT ONE. MEASURED:
-	 * a CAS release from PENDING alone broke the boot twelve times out of twelve, because the plain store it
-	 * replaced also returned a slot left at DONE -- and the code's own comment records that leaving a slot at DONE
-	 * breaks the boot worse than any other choice. So the only thing this changes is the CLAIMED case: the server
-	 * owns the request, and the slot stays as it is until its completion arrives. */
-	if (__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_CLAIMED) {
-		static int __release_held = 0;
-		if (!__release_held) {
-			__release_held = 1;
-			stream_tag(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
-				(unsigned)__atomic_load_n(&(page)->request_op, __ATOMIC_ACQUIRE),
-				(unsigned)__atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE),
-				(unsigned)__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE),
-				(int)LINUX_SYSCALL(__NR_gettid));
-		}
-	} else {
-		DSERVER_PROCESS_CONTROL_RELEASE(page);
-	}
-	__MLDR_PLANE_STEP("L-released", DSERVER_PROCESS_CONTROL_OP_ATTACH_LANE);
+				int32_t seenStatus = page->reply_status;
+				uint64_t seenReject = page->reply_payload[0];
+				uint64_t seenWakeToken = page->reply_payload[1];
+				DSERVER_PROCESS_CONTROL_RELEASE(page);
 				if (seenState == DSERVER_PROCESS_CONTROL_DONE &&
 				    seenSeq == mine) {
-					rc = page->reply_status;
-					reject = (uint32_t)page->reply_payload[0];
+					rc = seenStatus;
+					reject = (uint32_t)seenReject;
 					{
-						uint64_t wakeToken = page->reply_payload[1];
+						uint64_t wakeToken = seenWakeToken;
 						if (wakeToken != 0) {
 							wake_fd = __dserver_fd_courier_receive(wakeToken);
 						}
@@ -1940,12 +1908,6 @@ static gr_lane_t* gr_attach_lane(int tid) {
 							(unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE));
 					}
 				} else {
-					// never claimed: safe to publish again, bounded
-					if (attach_publish_attempts < 3) {
-						stream_tag(2, "[dring-plane-attach] republish tid=%d attempt=%d\n",
-							(int)tid, attach_publish_attempts);
-						goto plane_attach_retry;
-					}
 					if (diag) {
 						stream_tag(2, "[dring-plane-attach] unanswered tid=%d seq=%u state=%u waited_ms=%u\n",
 							(int)tid, (unsigned)mine,
@@ -3266,60 +3228,7 @@ int __dserver_plane_urgent_publish(uint32_t op, uint64_t p0, uint64_t p1, uint64
 // calls), and `__dserver_ring_env_cache` points at it. Empty means "unset".
 static char __dserver_ring_env_value[16] = { 0 };
 static const char* __dserver_ring_env_cache = __dserver_ring_env_value;
-/* A BUSY PLANE SLOT IS A TRANSIENT, SO THE RETRY LIVES IN ONE PLACE (dar-4cp9). MEASURED: thirteen call sites
- * in this tree publish to the plane and fall back to the datagram when it answers -1, and each fallback is a
- * correctness cliff under the hard socket gate -- the datagram is denied, the call never runs, and on a boot
- * path the process aborts. The move_member denial that killed launchd was exactly one of those, and the local
- * retry written for it made 30 boots produce zero denials. Rather than repeat that loop thirteen times, the
- * bounded retry now wraps the entry point itself, so every caller inherits it and no caller's contract changes:
- * -1 still means "not published / not completed", just only after the attempts are exhausted. */
-int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3,
-	uint64_t* outReply0, uint64_t* outReply1);
 int __dserver_plane_request_ex(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3,
-	uint64_t* outReply0, uint64_t* outReply1) {
-	int st = -1;
-	for (int attempt = 0; attempt < 9; ++attempt) {
-		st = __dserver_plane_request_once(op, p0, p1, p2, p3, outReply0, outReply1);
-		if (st != -1) {
-			return st;
-		}
-		if (attempt == 0) {
-			/* Named once per process: a retry that happens silently would make a systematic slot problem look
-			 * like a slightly slower boot. */
-			static int refused_once = 0;
-			if (!refused_once) {
-				refused_once = 1;
-				__simple_printf("[plane-retry] first -1 op=%u tid=%d\n",
-					(unsigned)op, (int)LINUX_SYSCALL(__NR_gettid));
-			}
-		}
-		/* A YIELD IS NOT A WAIT. MEASURED 2026-10-23: `[plane-timeout] op=19 state=0 seq=30 mine=29 rstate=2` --
-		 * the slot was taken by another thread between our publish and the reply, and nine sched_yield attempts
-		 * never gave the competing transaction time to finish, so the caller fell back to the retired datagram and
-		 * aborted. Sleep one millisecond per attempt instead: the competitor's round trip is microseconds, and the
-		 * whole bound stays single-digit milliseconds. */
-		{
-			long ts[2] = {0, 1000000L};
-			(void)LINUX_SYSCALL6(__NR_nanosleep, ts, 0, 0, 0, 0, 0);
-		}
-	}
-	/* AN EXHAUSTED RETRY MUST BE NAMEABLE (measured while chasing the mod_refs abort). The first -1 prints
-	 * `[plane-retry]`, which says only that a retry HAPPENED; the exit that actually decides the caller's fate
-	 * printed nothing, so "the plane refused once and then answered" and "the plane never answered at all" left
-	 * the same log -- and the caller's next act is the datagram fallback the hard socket gate denies, i.e. the
-	 * abort. Bounded per process, raw, literal and allocation-free, like the rest of this file's instruments. */
-	{
-		static int exhausted_reported = 0;
-		if (exhausted_reported < 8) {
-			++exhausted_reported;
-			__simple_printf("[plane-exhausted] n=%d op=%u tid=%d attempts=9 status=%d\n",
-				exhausted_reported, (unsigned)op, (int)LINUX_SYSCALL(__NR_gettid), (int)st);
-		}
-	}
-	return st;
-}
-
-int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3,
 	uint64_t* outReply0, uint64_t* outReply1) {
 	struct dserver_process_control* page =
 		(struct dserver_process_control*)__dserver_process_control_page();
@@ -3386,15 +3295,7 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 		__MLDR_PLANE_REFUSE("version", __atomic_load_n(&page->version, __ATOMIC_ACQUIRE), DSERVER_PROCESS_CONTROL_VERSION);
 		return -1;
 	}
-	// perf#30 (doc section 232): a slot left at DONE by the SERVER's completion store is CLAIMABLE -- exactly the
-	// remedy doc section 195 applied to the LOADER's copy of this loop and applied to only one of the two copies.
-	// MEASURED here: this loop accepted IDLE only, the completion store leaves `request_state = DONE` (server.cpp
-	// stores DONE on every reply, and a guest that fell back to the datagram for that request never releases it),
-	// and the slot was then unusable for the life of the process: `[plane-refuse] why=no-slot op=9 a=2 b=0x500000004`
-	// -- a = DONE (2) and the holder is op 5 seq 4 -- after which every later request timed out at 2 s, took the
-	// datagram, and was DENIED by the hard socket hatch, so the call never ran at all (the stall, exactly). The
-	// publisher reads its ANSWER from reply_state, never from this flag, so reusing a completed slot is what
-	// "the publisher owns the slot until it has read its answer" already means. IDLE and DONE alternate, as in mldr.
+	// DONE is still owned by its publisher; only IDLE is a free slot.
 	__MLDR_PLANE_STEP("E-claim", op);
 	// MEASURED need: the thread died between E-claim and F-claimed, i.e. inside this loop, and the loop's only
 	// page access is this load+CAS on `page`. Printing the OBSERVED value first separates "the page mapping the
@@ -3402,27 +3303,8 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 	// Bounded: the first three iterations and every 500th after that.
 	static int __claim_iters = 0;
 	int slot = 0;
-	static uint32_t claim_seq = 0;
-	uint32_t claim_gen = __atomic_add_fetch(&claim_seq, 1, __ATOMIC_RELAXED);
 	for (int t = 0; t < 2600 && !slot; ++t) {
-		uint32_t expect;
-		{
-			uint32_t obs = __atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE);
-			if (obs == DSERVER_PROCESS_CONTROL_IDLE || obs == DSERVER_PROCESS_CONTROL_DONE) {
-				expect = obs;
-			} else if (t >= 2000 && obs == DSERVER_PROCESS_CONTROL_PENDING &&
-			           __atomic_load_n(&page->request_seq, __ATOMIC_ACQUIRE) < claim_gen) {
-				/* RECLAIM AN OLDER GENERATION THE SERVER NEVER COMPLETED (dar-b5pe, case G). Without this, the
-				 * conditional release above leaves such a slot PENDING forever and the boot cannot proceed --
-				 * measured: an ownership-safe release alone turned twelve of twelve boots into BOOT-FAIL. The
-				 * reclaim is generation-scoped, so a request that is merely slow keeps its slot: only a PENDING
-				 * slot whose published generation is older than this publisher's may be taken, and only after
-				 * the ordinary bound has expired. */
-				expect = obs;
-			} else {
-				expect = 0xffffffffu;
-			}
-		}
+		uint32_t expect = DSERVER_PROCESS_CONTROL_IDLE;
 		if (__plane_steps_enabled() && (t < 3 || (t % 500) == 0) && __claim_iters < 40) {
 			++__claim_iters;
 			uint32_t obs = __atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE);
@@ -3430,13 +3312,8 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 				__claim_iters, t, (unsigned)obs, (unsigned)expect, (void*)page, (unsigned)(op), __diag_ring_tid());
 		}
 		if (expect != 0xffffffffu &&
-		    __atomic_compare_exchange_n(&page->request_state, &expect,
-		        DSERVER_PROCESS_CONTROL_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		    __atomic_compare_exchange_n(&page->request_state, &expect, DSERVER_PROCESS_CONTROL_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			slot = 1;
-			if (t >= 2000) {
-				stream_tag(2, "[plane-reclaim] op=%u t=%d gen=%u tid=%d\n",
-					(unsigned)op, t, (unsigned)claim_gen, __diag_ring_tid());
-			}
 			break;
 		}
 		long ts[2] = {0, 1000000L};
@@ -3470,20 +3347,8 @@ int __dserver_plane_request_once(uint32_t op, uint64_t p0, uint64_t p1, uint64_t
 		return -1;   // no slot within the bound: the caller may fall back
 	}
 	__MLDR_PLANE_STEP("F-claimed", op);
-	static uint32_t seq = 0;
-	/* BOUNDED REPUBLISH (dar-4cp9). MEASURED: the reply wait below had NO bound, so a request whose completion
-	 * never arrived left the calling thread inside this function forever -- the entry trace showed [plane-enter]
-	 * with no exit mark, launchd never reached its fallback, and the boot failed as a shellspawn timeout. Exactly
-	 * one boot in about five reproduces it. Re-publishing is safe for the same reason the attach re-publish is
-	 * safe: a transaction is keyed by (pid, seq), so a new sequence is a NEW transaction. The label sits before
-	 * every state this request owns, so a retry re-initialises them rather than continuing with stale ones, and
-	 * the doorbell is re-rung because it is published after the label. */
-	int plane_attempts = 0;
-	long long plane_wait_started = 0;
-	long long plane_wait_elapsed = 0;
-plane_request_again:
-	++plane_attempts;
-	uint32_t mine = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+	// Publication is irrevocable until the matching Call actually completes.
+	uint32_t mine = DSERVER_PROCESS_CONTROL_NEXT_SEQ(page);
 	page->reply_state = DSERVER_PROCESS_CONTROL_IDLE;
 	// perf#30 (doc section 91): CLEAR the reply payload with the request. MEASURED: a descriptor-bearing
 	// request whose server side sent nothing left the PREVIOUS request's token in reply_payload[1], and the
@@ -3551,54 +3416,13 @@ plane_request_again:
 		{
 			uint32_t seen = page->futex;
 			long ts[2] = {0, claimed ? 2000000L : 1000000L};
-			if (page->reply_state == DSERVER_PROCESS_CONTROL_DONE) { break; }
+			if (__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_DONE
+			    && page->reply_seq == mine) { break; }
 			(void)LINUX_SYSCALL6(__NR_futex, &page->futex, 0, seen, ts, 0, 0);
 			// perf#30 DIAGNOSIS: a published request whose completion never arrives. Without this, the wait is
 			// silent (the loop only leaves on DONE), so "the server never serviced op N" and "the server serviced
 			// it and the guest cannot see the completion" are indistinguishable from the outside. ONE line per
 			// process, after ~5 s of timeouts, from the same raw writer the refusal path uses (no allocation).
-			/* The bound that makes this wait finite. Two seconds of timeouts (2000 slow steps) is far
-			 * beyond any healthy completion on this path -- the same order the attach route uses -- and three
-			 * attempts cover the measured transient. After the last attempt the wait is left as it was, so a
-			 * legitimately slow operation behaves exactly as before. */
-			/* TIME, NOT ITERATIONS. MEASURED: this bound was written as `slow >= 2000` iterations, and the
-			 * futex wait above uses a one-to-two second timeout, so 2000 iterations is twenty to forty minutes --
-			 * the republish could never fire, which is exactly what the logs showed (republish=0 while threads sat
-			 * in this wait: [plane-enter] with no exit, and plane-slow never reached either for the same reason).
-			 * The clock is read with the raw Linux call against CLOCK_MONOTONIC, so the bound is host time and does
-			 * not depend on the guest clock. */
-			{
-				long nowts[2] = {0, 0};
-				(void)LINUX_SYSCALL2(__NR_clock_gettime, 1 /*CLOCK_MONOTONIC*/, (long)nowts);
-				long long nowms = (long long)nowts[0] * 1000ll + (long long)(nowts[1] / 1000000l);
-				if (plane_wait_started == 0) { plane_wait_started = nowms; }
-				plane_wait_elapsed = nowms - plane_wait_started;
-			}
-			if (plane_attempts < 3 && plane_wait_started != 0 && plane_wait_elapsed >= 2000) {
-				stream_tag(2, "[plane-republish] op=%u attempt=%d state=%u rseq=%u tid=%d\n",
-					(unsigned)op, plane_attempts,
-					(unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE),
-					(unsigned)page->reply_seq, (int)LINUX_SYSCALL(__NR_gettid));
-				/* A GIVE-UP MUST NOT TAKE BACK A SLOT THE SERVER OWNS (dar-b5pe), AND IT MUST STILL RETURN A SPENT ONE. MEASURED:
-	 * a CAS release from PENDING alone broke the boot twelve times out of twelve, because the plain store it
-	 * replaced also returned a slot left at DONE -- and the code's own comment records that leaving a slot at DONE
-	 * breaks the boot worse than any other choice. So the only thing this changes is the CLAIMED case: the server
-	 * owns the request, and the slot stays as it is until its completion arrives. */
-	if (__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_CLAIMED) {
-		static int __release_held = 0;
-		if (!__release_held) {
-			__release_held = 1;
-			stream_tag(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
-				(unsigned)__atomic_load_n(&(page)->request_op, __ATOMIC_ACQUIRE),
-				(unsigned)__atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE),
-				(unsigned)__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE),
-				(int)LINUX_SYSCALL(__NR_gettid));
-		}
-	} else {
-		DSERVER_PROCESS_CONTROL_RELEASE(page);
-	}
-				goto plane_request_again;
-			}
 			if (++slow >= 5000 && !planeSlowReported) {
 				planeSlowReported = 1;
 				stream_tag(2, "[plane-slow op=%u state=%u rseq=%u rs=%d rq=%u tid=%d]\n",
@@ -3609,50 +3433,12 @@ plane_request_again:
 			}
 		}
 	}
-	uint32_t seenState = __atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE);
-	uint32_t seenSeq = page->reply_seq;
 	int32_t seenStatus = page->reply_status;
 	// the reply PAYLOAD is part of the answer and must be snapshotted before the release too: the
 	// descriptor-bearing routes return a courier token there (the same split ATTACH_LANE uses).
 	uint64_t seenReply0 = page->reply_payload[0];
 	uint64_t seenReply1 = page->reply_payload[1];
-	{ uint32_t _st = __atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE); if (_st == DSERVER_PROCESS_CONTROL_PENDING) { static const char _m[] = "[release-drops-pending] site=dserver-ring.c:2752\n"; long _a = 1, _d = 2, _s = (long)_m, _n = sizeof(_m) - 1; __asm__ volatile("syscall" : "+a"(_a), "+D"(_d), "+S"(_s), "+d"(_n) : : "rcx", "r11", "memory"); } }
-	/* A GIVE-UP MUST NOT TAKE BACK A SLOT THE SERVER OWNS (dar-b5pe), AND IT MUST STILL RETURN A SPENT ONE. MEASURED:
-	 * a CAS release from PENDING alone broke the boot twelve times out of twelve, because the plain store it
-	 * replaced also returned a slot left at DONE -- and the code's own comment records that leaving a slot at DONE
-	 * breaks the boot worse than any other choice. So the only thing this changes is the CLAIMED case: the server
-	 * owns the request, and the slot stays as it is until its completion arrives. */
-	if (__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_CLAIMED) {
-		static int __release_held = 0;
-		if (!__release_held) {
-			__release_held = 1;
-			stream_tag(2, "[release-held-claimed] op=%u state=%u rstate=%u tid=%d\n",
-				(unsigned)__atomic_load_n(&(page)->request_op, __ATOMIC_ACQUIRE),
-				(unsigned)__atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE),
-				(unsigned)__atomic_load_n(&(page)->reply_state, __ATOMIC_ACQUIRE),
-				(int)LINUX_SYSCALL(__NR_gettid));
-		}
-	} else {
-		DSERVER_PROCESS_CONTROL_RELEASE(page);
-	}
-	if (seenState != DSERVER_PROCESS_CONTROL_DONE || seenSeq != mine) {
-		/* A GIVE-UP MUST NAME WHAT IT SAW. MEASURED 2026-10-23: `[plane-exhausted] op=19` was the only line a
-		 * failing run produced, so "the server never claimed the request" and "the server claimed it and the reply
-		 * never arrived" were indistinguishable -- and they have different fixes. Bounded per process, always on,
-		 * allocation-free, like the rest of this file's instruments. */
-		static int __timeout_reported = 0;
-		if (__timeout_reported < 4) {
-			++__timeout_reported;
-			__simple_printf("[plane-timeout] n=%d op=%u state=%u seq=%llu mine=%llu rstate=%u tid=%d\n",
-				__timeout_reported, (unsigned)op,
-				(unsigned)__atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE),
-				(unsigned long long)__atomic_load_n(&page->request_seq, __ATOMIC_ACQUIRE),
-				(unsigned long long)mine,
-				(unsigned)__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE),
-				(int)LINUX_SYSCALL(__NR_gettid));
-		}
-		return -1;
-	}
+	DSERVER_PROCESS_CONTROL_RELEASE(page);
 	__MLDR_PLANE_STEP("M-returning", op);
 	if (outReply0) { *outReply0 = seenReply0; }
 	if (outReply1) { *outReply1 = seenReply1; }

@@ -143,8 +143,7 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 				int slot = 0;
 				for (int t = 0; t < 2000 && !slot; ++t) {
 					uint32_t expect = DSERVER_PROCESS_CONTROL_IDLE;
-					if (__atomic_compare_exchange_n(&page->request_state, &expect,
-					        DSERVER_PROCESS_CONTROL_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					if (__atomic_compare_exchange_n(&page->request_state, &expect, DSERVER_PROCESS_CONTROL_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 						slot = 1;
 						break;
 					}
@@ -154,9 +153,7 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 					}
 				}
 				if (slot) {
-					static uint32_t fork_checkin_seq = 0;
-					// ATOMIC (doc section 70): see execve.c -- a plain ++ can collide between threads.
-					uint32_t mine = __atomic_add_fetch(&fork_checkin_seq, 1, __ATOMIC_RELAXED);
+					uint32_t mine = DSERVER_PROCESS_CONTROL_NEXT_SEQ(page);
 					page->reply_state = DSERVER_PROCESS_CONTROL_IDLE;
 					page->request_op = DSERVER_PROCESS_CONTROL_OP_CHECKIN;
 					// perf#30 (directive D1): THREAD IDENTITY travels with every request, including this
@@ -181,7 +178,7 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 						}
 					}
 					int spins = 0, claimed = 0;
-					while (__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE) != DSERVER_PROCESS_CONTROL_DONE) {
+					while (!DSERVER_PROCESS_CONTROL_REPLIED(page, mine)) {
 						if (__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_CLAIMED) {
 							claimed = 1;
 						}
@@ -189,7 +186,7 @@ static long fork_with_exit_signal(int exit_signal, int* pidfd)
 						{
 							uint32_t seen = page->futex;
 							long ts[2] = {0, claimed ? 2000000L : 1000000L};
-							if (page->reply_state == DSERVER_PROCESS_CONTROL_DONE) { break; }
+							if (DSERVER_PROCESS_CONTROL_REPLIED(page, mine)) { break; }
 							(void)LINUX_SYSCALL6(__NR_futex, &page->futex, 0, seen, ts, 0, 0);
 						}
 					}

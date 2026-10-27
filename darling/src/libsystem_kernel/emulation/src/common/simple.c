@@ -9,8 +9,10 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 
 #include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
 
 extern char* memchr(char* buf, int c, __SIZE_TYPE__ n);
 
@@ -415,7 +417,10 @@ void __simple_vkprintf(const char* format, va_list args)
 {
 	char buffer[512];
 	__simple_vsnprintf(buffer, sizeof(buffer), format, args);
-	dserver_rpc_kprintf(buffer, __simple_strlen(buffer));
+	// Keep the stack buffer alive until the ordinary server Call has replied.
+	// Logging also runs before ring attachment, so use the management plane.
+	(void)__dserver_plane_request(DSERVER_PROCESS_CONTROL_OP_KPRINTF,
+		(uint64_t)(uintptr_t)buffer, (uint64_t)__simple_strlen(buffer), 0, 0);
 }
 
 __attribute__ ((visibility ("default")))

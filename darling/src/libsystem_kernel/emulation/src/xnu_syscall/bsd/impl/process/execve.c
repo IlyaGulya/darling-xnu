@@ -281,41 +281,16 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			uint64_t token = __dserver_fd_courier_send(dserver_execve_pipe[0], DSERVER_FD_COURIER_KIND_CHECKOUT_FD);
 			if (token != 0) {
 				int slot = 0;
-				// NO SILENT DATAGRAM FALLBACK FOR A SHAPE THE PLANE CAN CARRY (dar-b5pe). MEASURED: when this
-				// claim failed, the code fell through to dserver_rpc_checkout, i.e. to the ordinary datagram
-				// transport, which under DARLING_DISABLE_THREAD_RPC_UDS=1 reports
-				// `[rpc-socket-DENIED] call=checkout image=kernel denied=1` and then aborts the process -- one run
-				// in forty of a guarded soak, which is why that run's log ends at a denial and a native exit
-				// status. The claim below therefore uses the SAME generation-scoped rule as the plane's publisher:
-				// a slot a previous generation left PENDING may be reclaimed once the ordinary bound has expired,
-				// while a slot the server has CLAIMED is never taken. The generation is taken BEFORE the loop,
-				// because the reclaim predicate needs it.
-				static uint32_t checkout_seq = 0;
-				uint32_t mine = __atomic_add_fetch(&checkout_seq, 1, __ATOMIC_RELAXED);
+				// A busy or abandoned slot is unavailable, never reclaimed by age.
 				for (int t = 0; t < 2600 && !slot; ++t) {
-					uint32_t expect;
-					{
-						uint32_t obs = __atomic_load_n(&page->request_state, __ATOMIC_ACQUIRE);
-						if (obs == DSERVER_PROCESS_CONTROL_IDLE || obs == DSERVER_PROCESS_CONTROL_DONE) {
-							expect = obs;
-						} else if (t >= 2000 && obs == DSERVER_PROCESS_CONTROL_PENDING &&
-						           __atomic_load_n(&page->request_seq, __ATOMIC_ACQUIRE) < mine) {
-							expect = obs;
-						} else {
-							expect = 0xffffffffu;
-						}
-					}
+					uint32_t expect = DSERVER_PROCESS_CONTROL_IDLE;
 					if (expect != 0xffffffffu &&
-					    __atomic_compare_exchange_n(&page->request_state, &expect,
-					        DSERVER_PROCESS_CONTROL_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { slot = 1; break; }
+					    __atomic_compare_exchange_n(&page->request_state, &expect, DSERVER_PROCESS_CONTROL_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { slot = 1; break; }
 					long ts[2] = {0, 1000000L};
 					(void)LINUX_SYSCALL6(__NR_nanosleep, ts, 0, 0, 0, 0, 0);
 				}
 				if (slot) {
-					// ATOMIC (doc section 70): a plain ++ in a multi-threaded process can hand two threads the SAME
-					// sequence, so the server answers one of them and the other sees reply_seq != mine, refuses the
-					// result and repeats the operation on another transport. MEASURED: every thread-create that fell
-					// back had its page request serviced with status 0, which leaves this collision as the cause.
+					uint32_t mine = DSERVER_PROCESS_CONTROL_NEXT_SEQ(page);
 					page->reply_state = DSERVER_PROCESS_CONTROL_IDLE;
 					page->request_op = DSERVER_PROCESS_CONTROL_OP_CHECKOUT;
 					// perf#30 (directive D1): THREAD IDENTITY travels with every request, including this
@@ -336,13 +311,13 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 						}
 					}
 					int spins = 0, claimed = 0;
-					while (__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE) != DSERVER_PROCESS_CONTROL_DONE) {
+					while (!DSERVER_PROCESS_CONTROL_REPLIED(page, mine)) {
 						if (__atomic_load_n(&page->reply_state, __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_CLAIMED) { claimed = 1; }
 						if (++spins < 20000) { continue; }
 						{
 							uint32_t seen = page->futex;
 							long ts[2] = {0, claimed ? 2000000L : 1000000L};
-							if (page->reply_state == DSERVER_PROCESS_CONTROL_DONE) { break; }
+							if (DSERVER_PROCESS_CONTROL_REPLIED(page, mine)) { break; }
 							(void)LINUX_SYSCALL6(__NR_futex, &page->futex, 0, seen, ts, 0, 0);
 						}
 					}
@@ -353,7 +328,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	{ uint32_t _st = __atomic_load_n(&(page)->request_state, __ATOMIC_ACQUIRE); if (_st == DSERVER_PROCESS_CONTROL_PENDING) { static const char _m[] = "[release-drops-pending] site=execve.c:313\n"; long _a = 1, _d = 2, _s = (long)_m, _n = sizeof(_m) - 1; __asm__ volatile("syscall" : "+a"(_a), "+D"(_d), "+S"(_s), "+d"(_n) : : "rcx", "r11", "memory"); } }
 					DSERVER_PROCESS_CONTROL_RELEASE(page);
 					if (seenState == DSERVER_PROCESS_CONTROL_DONE && seenSeq == mine) {
-						ret = page->reply_status; viaPage = 1;
+						ret = seenStatus; viaPage = 1;
 					} else if (claimed) { ret = 0; viaPage = 1; }
 				}
 			}

@@ -1,6 +1,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/accept.h>
 
 #include <sys/fcntl.h>
+#include <sys/errno.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -12,6 +13,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 
 long sys_accept(int fd, void* from, int* socklen)
 {
@@ -22,21 +24,32 @@ long sys_accept(int fd, void* from, int* socklen)
 long sys_accept_nocancel(int fd, void* from, int* socklen)
 {
 	int ret;
-	struct sockaddr_fixup* fixed;
+	if (from != NULL && socklen == NULL)
+		return -EFAULT;
+	if (from != NULL && *socklen < 0)
+		return -EINVAL;
+	union sockaddr_fixup_buffer host;
+	int host_length = sizeof(host);
+	unsigned int capacity = from != NULL ? *socklen : 0;
 
 #ifdef __NR_socketcall
-	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_ACCEPT, ((long[6]) { fd, from, socklen }));
+	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_ACCEPT, ((long[6]) { fd, from != NULL ? &host : NULL, from != NULL ? &host_length : NULL }));
 #else
-	ret = LINUX_SYSCALL(__NR_accept, fd, from, socklen);
+	ret = LINUX_SYSCALL(__NR_accept, fd, from != NULL ? &host : NULL, from != NULL ? &host_length : NULL);
 #endif
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else
 	{
-		fixed = (struct sockaddr_fixup*) from;
-		fixed->bsd_family = sfamily_linux_to_bsd(fixed->linux_family);
-		fixed->bsd_length = *socklen;
+		if (from != NULL) {
+			int length = sockaddr_fixup_from_linux(from, &host, host_length, capacity);
+			if (length < 0) {
+				sys_close_nocancel(ret);
+				return length;
+			}
+			*socklen = length;
+		}
 
 		// on macOS (and BSD), accept-ed sockets inherit O_NONBLOCK
 		int parent_flags = sys_fcntl_nocancel(fd, F_GETFL, 0);
