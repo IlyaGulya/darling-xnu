@@ -1,5 +1,6 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/accept.h>
 
+#include <stddef.h>
 #include <sys/fcntl.h>
 #include <sys/errno.h>
 

@@ -1,5 +1,6 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockname.h>
 
+#include <stddef.h>
 #include <sys/socket.h>
 #include <sys/errno.h>
 
