@@ -1690,6 +1690,12 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 	if (ctxt->symlink_depth > MAX_SYMLINK_DEPTH)
 		return -LINUX_ELOOP;
 
+#ifdef EUNION
+	/* A relative base is canonical, but its upper spelling may not exist.
+	 * Named components resolve their route below; elision must not skip it. */
+	bool directory_unresolved = *input_path != '/';
+#endif
+
 	if (*input_path == '/')
 	{
 		strcpy(ctxt->current_path, ctxt->current_root);
@@ -1714,6 +1720,9 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 
 			if (len == 2 && input_path[0] == '.' && input_path[1] == '.') // ..
 			{
+#ifdef EUNION
+				directory_unresolved = true;
+#endif
 				// Returning back into the vchrooted area
 				if (ctxt->current_path_len <= 1)
 				{
@@ -1749,6 +1758,9 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 			}
 			else
 			{
+#ifdef EUNION
+				directory_unresolved = false;
+#endif
 				if (len + ctxt->current_path_len + 2 > sizeof(ctxt->current_path))
 					return -LINUX_ENOENT;
 				
@@ -1984,6 +1996,42 @@ ignore_symlink:
 		while (*input_path == '/')
 			input_path++;
 	}
+
+#ifdef EUNION
+	if (directory_unresolved && libexec_path_len > 0)
+	{
+		struct eunion_resolver resolver = eunion_current_resolver();
+		char guest[4096];
+		int guest_path_status = eunion_guest_path_from_host(
+			&resolver, ctxt->current_path, guest, sizeof(guest));
+		if (guest_path_status < 0)
+			return -LINUX_ENAMETOOLONG;
+		if (guest_path_status == 0)
+		{
+			if (!strncmp(guest, "/.union-work", 12) &&
+				(!guest[12] || guest[12] == '/')) return -LINUX_ENOENT;
+			struct eunion_resolver_result resolution;
+			if (eunion_resolve_path(&resolver, guest, &resolution) != 0)
+				return -LINUX_ENAMETOOLONG;
+			if (resolution.layer == EUNION_RESOLVER_WHITEOUT)
+				return -LINUX_ENOENT;
+			if (resolution.layer == EUNION_RESOLVER_ERROR)
+				return resolution.error;
+			if (resolution.layer == EUNION_RESOLVER_LOWER)
+			{
+				ctxt->current_root = libexec_path;
+				ctxt->current_root_len = libexec_path_len;
+			}
+			else
+			{
+				ctxt->current_root = prefix_path;
+				ctxt->current_root_len = prefix_path_len;
+			}
+			ctxt->current_path_len = (int)strlen(resolution.host_path);
+			memcpy(ctxt->current_path, resolution.host_path, ctxt->current_path_len + 1);
+		}
+	}
+#endif
 
 	return 0;
 }
