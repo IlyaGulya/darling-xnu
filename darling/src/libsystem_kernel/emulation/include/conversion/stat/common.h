@@ -51,7 +51,6 @@ typedef long long __kernel_long_t;
 #	undef st_atime
 #	undef st_mtime
 #	undef st_ctime
-#	undef __unused
 #endif
 
 struct linux_stat {
