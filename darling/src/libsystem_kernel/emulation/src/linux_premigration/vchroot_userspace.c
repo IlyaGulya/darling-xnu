@@ -346,13 +346,16 @@ static int eunion_guest_path_safe(const char* guest)
 // under `root` (prefix_path or libexec_path). Returns length, or -1 on overflow.
 static int eunion_host_path(const char* root, int root_len, const char* guest, char* out, int cap)
 {
-	int glen = (int)strlen(guest);
+	/* A root base must not end in '/': component expansion appends exactly
+	 * one separator, and namespace admission consumes canonical guest names. */
+	int glen = root_len > 0 && guest[0] == '/' && !guest[1] ? 0 : (int)strlen(guest);
 	if (eunion_guest_path_safe(guest) < 0)
 		return -1;
 	if (root_len + glen + 1 > cap)
 		return -1;
 	memcpy(out, root, root_len);
-	memcpy(out + root_len, guest, glen + 1);
+	memcpy(out + root_len, guest, glen);
+	out[root_len + glen] = '\0';
 	return root_len + glen;
 }
 
