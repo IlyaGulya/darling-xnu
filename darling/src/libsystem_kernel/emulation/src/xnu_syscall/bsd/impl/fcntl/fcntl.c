@@ -75,6 +75,20 @@ long sys_fcntl(int fd, int cmd, long arg)
 	return sys_fcntl_nocancel(fd, cmd, arg);
 }
 
+/* Private one-pass replacement hint, not Darwin F_NOCACHE semantics. */
+VISIBLE
+long __darling_fadvise_noreuse(int fd)
+{
+	enum { LINUX_POSIX_FADV_NOREUSE = 5 };
+#ifdef __i386__
+	long ret = LINUX_SYSCALL(__NR_fadvise64_64, fd, LL_ARG(0LL), LL_ARG(0LL),
+		LINUX_POSIX_FADV_NOREUSE);
+#else
+	long ret = LINUX_SYSCALL(__NR_fadvise64, fd, 0LL, 0LL, LINUX_POSIX_FADV_NOREUSE);
+#endif
+	return ret < 0 ? errno_linux_to_bsd(ret) : ret;
+}
+
 long sys_fcntl_nocancel(int fd, int cmd, long arg)
 {
 	int ret, linux_cmd = cmd_bsd_to_linux(cmd);
