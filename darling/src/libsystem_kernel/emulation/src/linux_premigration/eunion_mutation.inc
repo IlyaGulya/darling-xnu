@@ -134,10 +134,12 @@ int vchroot_mutation_plan(struct eunion_mutation* tx, struct vchroot_expand_args
 	if (size == sizeof(args->path)) return eunion_mutation_fail(tx, -LINUX_ENAMETOOLONG);
 	if (args->path[0] != '/') tx->flags |= EUNION_MUTATION_RELATIVE;
 	if (args->path[size - 1] == '/') tx->flags |= EUNION_MUTATION_TRAILING_SLASH;
-	if (intent == EUNION_INTENT_READ_OPEN) {
-		if (!(tx->flags & EUNION_MUTATION_OPEN)) return eunion_mutation_fail(tx, -LINUX_EINVAL);
+	if (intent == EUNION_INTENT_READ_OPEN || intent == EUNION_INTENT_CREATE ||
+		intent == EUNION_INTENT_CREATE_EXCLUSIVE) {
+		if (intent == EUNION_INTENT_READ_OPEN && !(tx->flags & EUNION_MUTATION_OPEN))
+			return eunion_mutation_fail(tx, -LINUX_EINVAL);
 		tx->visibility = EUNION_UNRESOLVED;
-		tx->action = EUNION_ACTION_READ_RESOLVE;
+		tx->action = EUNION_ACTION_RESOLVE;
 		tx->phase = EUNION_PHASE_PLANNED;
 		return 0;
 	}
@@ -536,18 +538,18 @@ int vchroot_mutation_prepare(struct eunion_mutation* tx, struct vchroot_expand_a
 	status = eunion_mutation_lock(tx);
 	if (status < 0) return eunion_mutation_fail(tx, status);
 	int validated = 0;
-	if (tx->intent == EUNION_INTENT_READ_OPEN) {
-		if (tx->action != EUNION_ACTION_READ_RESOLVE || tx->visibility != EUNION_UNRESOLVED)
-			return eunion_mutation_fail(tx, -LINUX_EINVAL);
-		/* Resolve the original owned spelling exactly once, after SH admission.
-		 * No provisional upper inode can become a returned readonly capability. */
-		status = eunion_mutation_resolve(tx, args, tx->intent, 0);
+	if (tx->visibility == EUNION_UNRESOLVED) {
+		if (tx->action != EUNION_ACTION_RESOLVE) return eunion_mutation_fail(tx, -LINUX_EINVAL);
+		/* Select creation visibility after EX admission, not before a concurrent
+		 * creator commits. Readonly opens similarly resolve under SH admission. */
+		status = eunion_mutation_resolve(tx, args, tx->intent,
+			eunion_intent_creates(tx->intent) ? strlen(args->path) : 0);
 		if (status < 0) return status;
-		if (!tx->managed) {
+		if (!tx->managed && !(tx->flags & EUNION_MUTATION_BIND)) {
 			eunion_namespace_release(tx->lock_fd);
 			tx->lock_fd = -1;
 			tx->lock_mode = EUNION_NAMESPACE_NONE;
-			/* Explicit HOST opens need no managed authority across native I/O. */
+			/* Explicit HOST operations need no managed authority across native I/O. */
 			eunion_mutation_restore_signals(tx);
 		}
 		validated = 1;

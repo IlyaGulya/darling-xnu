@@ -44,7 +44,7 @@ enum eunion_action {
 	EUNION_ACTION_REJECT, EUNION_ACTION_HOST, EUNION_ACTION_COPYUP,
 	EUNION_ACTION_CREATE, EUNION_ACTION_WHITEOUT, EUNION_ACTION_REMOVE,
 	EUNION_ACTION_RENAME, EUNION_ACTION_UPPER, EUNION_ACTION_NOOP,
-	EUNION_ACTION_READ_RESOLVE, EUNION_ACTION_READ_LOWER, EUNION_ACTION_READ_UPPER,
+	EUNION_ACTION_RESOLVE, EUNION_ACTION_READ_LOWER, EUNION_ACTION_READ_UPPER,
 };
 enum eunion_phase {
 	EUNION_PHASE_INVALID, EUNION_PHASE_PLANNED, EUNION_PHASE_PREPARED,
@@ -67,11 +67,12 @@ enum {
 };
 /* Zero-initialize before plan; input flags may be supplied first. prepare/finish
  * own all retained native descriptors, including failed preparation. READ_OPEN
- * defers resolution until SH admission and may return only an explicit readonly
- * lower route. Other managed native effects name upper authority. target_fd
- * serves fd effects; pin_fd may also retain a nofollow symlink without enabling
- * PINNED_PATH. Every successful prepare requires exactly one finish, including
- * COMPLETE; OPEN finish registers the native fd before releasing admission. */
+ * and single-path creation defer resolution until SH/EX admission respectively.
+ * Only readonly opens may return an explicit lower route; mutations name upper
+ * authority. target_fd serves fd effects; pin_fd may also retain a nofollow
+ * symlink without enabling PINNED_PATH. Every successful prepare requires exactly
+ * one finish, including COMPLETE; OPEN finish registers the native fd before
+ * releasing admission. */
 struct eunion_mutation {
 	enum eunion_intent intent;
 	enum eunion_visibility visibility;

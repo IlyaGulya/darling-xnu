@@ -106,8 +106,9 @@ void vchroot_namespace_postfork_release(struct eunion_fork_scope* scope)
 static enum eunion_namespace_mode eunion_mutation_gate_mode(const struct eunion_mutation* tx)
 {
 	if (tx->flags & EUNION_MUTATION_BIND) return EUNION_NAMESPACE_EXCLUSIVE;
-	if (tx->intent == EUNION_INTENT_READ_OPEN && tx->action == EUNION_ACTION_READ_RESOLVE)
-		return EUNION_NAMESPACE_SHARED;
+	if (tx->action == EUNION_ACTION_RESOLVE)
+		return tx->intent == EUNION_INTENT_READ_OPEN
+			? EUNION_NAMESPACE_SHARED : EUNION_NAMESPACE_EXCLUSIVE;
 	if (!tx->managed)
 		return tx->intent == EUNION_INTENT_RENAME_SOURCE && tx->peer && tx->peer->managed
 			? EUNION_NAMESPACE_EXCLUSIVE : EUNION_NAMESPACE_NONE;
