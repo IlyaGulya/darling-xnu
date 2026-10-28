@@ -1799,10 +1799,10 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 					// recompute the canonical upper-wins-then-lower resolution for THIS
 					// component regardless of which root earlier components landed on.
 					//
-					// Applies only while current_path is rooted under one of the two
-					// union layers (an EXIT_PATH escape or out-of-union path is left
-					// exactly as the baseline resolved it).
-					if (libexec_path_len > 0)
+					// Namespace authority, not lexical overlap with a layer root,
+					// permits union routing. A host escape may traverse the prefix
+					// itself to observe an upper-only name without lower fallback.
+					if (ctxt->current_root_len > 0 && libexec_path_len > 0)
 					{
 						struct eunion_resolver resolver = eunion_current_resolver();
 						char relbuf[4096];
@@ -2001,7 +2001,7 @@ ignore_symlink:
 	}
 
 #ifdef EUNION
-	if (directory_unresolved && libexec_path_len > 0)
+	if (directory_unresolved && ctxt->current_root_len > 0 && libexec_path_len > 0)
 	{
 		struct eunion_resolver resolver = eunion_current_resolver();
 		char guest[4096];
