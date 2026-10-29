@@ -173,6 +173,43 @@ static int __diag_env_is1(const char* key) {
 	return 0;
 }
 
+/* DARLING_DIAG uses comma-separated category names. Read the initial environment
+ * through the existing raw Linux path: this trap is also used before libc is ready.
+ * Cache at the call site so ordinary port operations do no environment I/O. */
+static int __diag_env_has(const char* token) {
+	char buf[8192];
+	const char key[] = "DARLING_DIAG=";
+	long tlen = 0;
+	while (token[tlen]) { ++tlen; }
+	long fd = __diag_sys4(257 /*openat*/, -100 /*AT_FDCWD*/, (long)"/proc/self/environ", 0 /*O_RDONLY*/, 0);
+	if (fd < 0) { return 0; }
+	long n = __diag_sys4(0 /*read*/, fd, (long)buf, (long)sizeof(buf), 0);
+	__diag_sys4(3 /*close*/, fd, 0, 0, 0);
+	for (long i = 0; i < n;) {
+		long end = i;
+		while (end < n && buf[end]) { ++end; }
+		if (end == n) { break; }
+		long j = 0;
+		while (j < (long)sizeof(key) - 1 && i + j < end && buf[i + j] == key[j]) { ++j; }
+		if (j == (long)sizeof(key) - 1) {
+			long p = i + j;
+			while (p < end) {
+				long start = p;
+				while (p < end && buf[p] != ',') { ++p; }
+				if (p - start == tlen) {
+					long k = 0;
+					while (k < tlen && buf[start + k] == token[k]) { ++k; }
+					if (k == tlen) { return 1; }
+				}
+				if (p < end) { ++p; }
+			}
+			return 0;
+		}
+		i = end + 1;
+	}
+	return 0;
+}
+
 // perf#30 DIAGNOSIS helper: LINUX-numbered raw gettid (the guest's syscall numbering), so a probe can carry the
 // same thread identity the server's ledger prints without including a header this file does not have.
 static int __diag_tid(void) {
@@ -809,11 +846,19 @@ kern_return_t _kernelrpc_mach_port_mod_refs_trap_impl(
 	// S2C -- until a proven-safe subset is gated. (See DSERVER_RING_C2S_OPCODES, rpc-supplement.h.)
 	int code = -1;
 	int planeStatus = -1;
+	static int modrefsDiag = -1;
+	int modrefs_diag = __atomic_load_n(&modrefsDiag, __ATOMIC_RELAXED);
+	if (modrefs_diag < 0) {
+		modrefs_diag = __diag_env_has("mach-port");
+		__atomic_store_n(&modrefsDiag, modrefs_diag, __ATOMIC_RELAXED);
+	}
 	// perf#30 DIAGNOSIS: name the two ends of the ONE call the workload stops in. Without these, "the workload
 	// never reached the trap" and "the trap ran and its answer is what stopped the workload" are the same
 	// observation from the outside (the workload's own next mark never appears either way).
-	__simple_printf("[modrefs-entry target=%u name=%u right=%d delta=%d]\n",
-		(unsigned)target, (unsigned)name, (int)right, (int)delta);
+	if (modrefs_diag) {
+		__simple_printf("[modrefs-entry target=%u name=%u right=%d delta=%d]\n",
+			(unsigned)target, (unsigned)name, (int)right, (int)delta);
+	}
 	// HOST-DISPOSITION PROBE, next to the point where the workload stops. MEASURED NEED: the guest's own
 	// sigaction API says SIGSEGV has a real handler, SIGSEGV is never blocked, and yet the kernel never enters the
 	// wrapper that runs that handler before the process dies of SIGSEGV. The guest's table is not the question --
@@ -863,9 +908,9 @@ kern_return_t _kernelrpc_mach_port_mod_refs_trap_impl(
 	// plane refused (`DARLING_GUEST_PLANE_OFF=1`) `[modrefs-entry]` prints and `[modrefs-exit]` never does, which
 	// covers both halves at once. These two marks split them; the transport's own per-call trace
 	// (`DARLING_GUEST_RING_TRACE=1` -> `RING_TRACE gen ENTER/EXIT callnum=`) splits it again inside the stub.
-	__simple_printf("[modrefs-plane-done status=%d]\n", (int)planeStatus);
+	if (modrefs_diag) { __simple_printf("[modrefs-plane-done status=%d]\n", (int)planeStatus); }
 	if (planeStatus == -1) {
-		__simple_printf("[modrefs-fallback-enter target=%u name=%u]\n", (unsigned)target, (unsigned)name);
+		if (modrefs_diag) { __simple_printf("[modrefs-fallback-enter target=%u name=%u]\n", (unsigned)target, (unsigned)name); }
 		// DUPLEX FIRST (perf#30 / dar-4cp9): mod_refs is destroy-capable and needs the caller to pump a munmap
 		// upcall, which is exactly what the duplex lane provides. Only a pre-publish miss or a pre-mutation
 		// DECLINE falls through to the ordinary RPC; a published request is never retried elsewhere.
@@ -878,7 +923,7 @@ kern_return_t _kernelrpc_mach_port_mod_refs_trap_impl(
 		__simple_printf("mach_port_mod_refs failed (internally): %d\n", code);
 		__simple_abort();
 	}
-	__simple_printf("[modrefs-exit code=%d plane=%d]\n", (int)code, (int)planeStatus);
+	if (modrefs_diag) { __simple_printf("[modrefs-exit code=%d plane=%d]\n", (int)code, (int)planeStatus); }
 
 	return code;
 }
