@@ -48,6 +48,8 @@
 #define LINUX_P_PIDFD 3
 
 extern _libkernel_functions_t _libkernel_functions;
+/* PID cache owned by libsyscall/custom/__getpid.S. */
+extern int _current_pid;
 
 long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
 		char** argvp, char** envp)
@@ -73,6 +75,9 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
 	if ((my_pid = fork_for_spawn(&pidfd)) == 0)
 	{
 		// child
+		/* fork_for_spawn bypasses __fork.S, which normally resets this cache.
+		 * Allocator child callbacks must distinguish this child from its parent. */
+		_current_pid = 0;
 		// close the reading side
 		close_internal(pipe[0]);
 
