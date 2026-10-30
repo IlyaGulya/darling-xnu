@@ -7,16 +7,31 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu99 -fvisibility=hidden -fPIC -fno-bu
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib")
 
 # ONE VINTAGE, ONE PLACE. These four values are the runtime's whole claim about which macOS the guest is, and they
-# must stay a REAL Apple pairing: Darwin 23.0.0 / build 23A344 / product 14.0 is macOS 14.0 (Darwin 23 is the 14.x
-# line). MEASURED BEFORE THE CHANGE: 20.6.0 / 20G1120 / 11.7.4 (macOS 11.7.4, Darwin 20) -- coherent, and too old for
-# modern clients: xcodebuild 26.3 carries `minos 14.0` and refused with
-# "Executable requires at least macOS 14.0, but is being run on macOS 11.7.4, and so is exiting."
+# must stay a REAL Apple pairing: Darwin 24.6.0 / build 24G84 / product 15.6 is macOS 15.6 (Darwin 24 is the 15.x
+# line).
 #
-# THE SAME VINTAGE MUST BE CHANGED IN ALL FIVE PLACES, or the guest claims two different systems at once: here
-# (kern.osrelease/kern.version/kern.osversion/kern.osproductversion, and uname(2), which reads the same EMULATED_*
-# values), src/frameworks/CoreServices/SystemVersion.plist (sw_vers, NSProcessInfo, WebCore and Security analytics),
-# and the checked-in SDK skeleton (SDK.../SDKSettings.plist and .json plus the platform Info.plist, which a compiler
-# reads for its default deployment target).
+# MEASURED BEFORE THE CHANGE: 23.0.0 / 23A344 / 14.0 (macOS 14.0). That satisfied xcodebuild 26.3's own `minos 14.0`,
+# but the SAME Xcode pins its `Contents/Info.plist` LSMinimumSystemVersion to 15.6, and Apple's libxcrun -- which
+# Darling's /usr/bin/{clang,cc,cpp} shims call through xcselect -- enforces a minimum on every tool it executes:
+# "clang: error: unable to execute utility \".../usr/bin/clang\" because it requires a newer version of macOS."
+# MEASURED reach: `make probes.h` in a genuine Ruby 3.4.8 build (dtrace -C runs /usr/bin/clang as cpp) failed on it,
+# and the same refusal hit /usr/bin/cpp and /usr/bin/clang directly.
+#
+# THIS BUMP DID NOT END THAT REFUSAL. With the system reporting 15.6 / 24G84 everywhere (kern.osproductversion,
+# sw_vers, NSProcessInfo all confirmed 15.6 in a guest run) the shims still refused, so libxcrun's decision is NOT
+# taken from the system version it can read through those interfaces. Its disassembly shows the comparison is
+# `util_has_valid_deployment_target(path)` -> `dyld_image_header_containing_address(&own GOT slot)` ->
+# `dyld_get_image_versions(header, ^(platform, sdk, min){ host = min if platform == macOS })`, i.e. the running
+# image's own minimum, compared against the tool's minimum. 15.6 is still the honest claim for a system that runs
+# Xcode 26.3, but the remaining refusal lives in that image-version lookup, not here.
+#
+# THE SAME VINTAGE MUST BE CHANGED IN BOTH SYSTEM-IDENTITY PLACES, or the guest claims two different systems at once:
+# here (kern.osrelease/kern.version/kern.osversion/kern.osproductversion, and uname(2), which reads the same
+# EMULATED_* values) and src/frameworks/CoreServices/SystemVersion.plist (sw_vers, NSProcessInfo, WebCore and
+# Security analytics). The checked-in SDK skeleton (SDK.../SDKSettings.plist and .json plus the platform Info.plist)
+# deliberately STAYS at 14.0: an SDK older than the system it runs on is an ordinary Apple pairing, and it is the
+# compiler's default deployment target, not the system's identity -- raising it would silently require 15.6 from
+# every guest binary built against the stub SDK.
 #
 # FOLLOW-UP, RECORDED HERE ON PURPOSE: our own components are still compiled with
 # -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET} = 11.0 (darling/CMakeLists.txt, "the version of macOS we're
@@ -26,10 +41,10 @@ set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib")
 # whoever raises it next should re-measure those paths.
 add_definitions(-DBSDTHREAD_WRAP_LINUX_PTHREAD
 	-DEMULATED_SYSNAME="Darwin"
-	-DEMULATED_RELEASE="23.0.0"
-	-DEMULATED_VERSION="Darwin Kernel Version 23.0.0"
-	-DEMULATED_OSVERSION="23A344"
-	-DEMULATED_OSPRODUCTVERSION="14.0"
+	-DEMULATED_RELEASE="24.6.0"
+	-DEMULATED_VERSION="Darwin Kernel Version 24.6.0"
+	-DEMULATED_OSVERSION="24G84"
+	-DEMULATED_OSPRODUCTVERSION="15.6"
 )
 
 # include src/startup for rtsig.h
