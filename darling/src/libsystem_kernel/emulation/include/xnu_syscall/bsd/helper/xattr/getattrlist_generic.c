@@ -157,7 +157,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 
 	rv = vchroot_expand(&vc);
 	if (rv < 0)
-		return rv;
+		return errno_linux_to_bsd(rv);
 #endif
 
 	struct darling_attrpack_entry entry;
@@ -174,25 +174,35 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		entry.name_len = strlen(name_buf);
 	}
 
+	/*
+	 * Resolve the object before packing anything. macOS getattrlist(2)
+	 * looks up the vnode first (namei/getattrlistat_internal), so a missing
+	 * object, a non-directory path component, or a bad descriptor fails
+	 * with ENOENT/ENOTDIR/EBADF even when only ATTR_CMN_NAME is requested.
+	 * The old code stat'ed only when an objtype-bearing attribute was
+	 * requested and then replaced a stat failure with VNON, which made
+	 * getattrlist succeed for paths that do not exist. Consumers such as
+	 * Ruby's Dir.glob then accepted fabricated paths.
+	 */
 	struct linux_stat lst;
-	long stat_rv = 0;
-	int need_stat = darling_attr_wants_objtype(alist);
-	if (need_stat) {
-		int lflags = (options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0;
+	int lflags = (options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0;
+	long stat_rv;
 #if HAS_PATH
 #ifdef __NR_newfstatat
-		stat_rv = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lst, lflags);
+	stat_rv = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lst, lflags);
 #else
-		stat_rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lst, lflags);
+	stat_rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lst, lflags);
 #endif
 #else
-		stat_rv = LINUX_SYSCALL(__NR_fstat, fd, &lst);
+	(void)lflags;
+	stat_rv = LINUX_SYSCALL(__NR_fstat, fd, &lst);
 #endif
-	}
+	if (stat_rv < 0)
+		return errno_linux_to_bsd(stat_rv);
 
 	if (alist->commonattr & DARLING_ATTR_CMN_OBJTYPE) {
 		entry.has_objtype = 1;
-		entry.objtype = (stat_rv >= 0) ? darling_objtype_from_mode(lst.st_mode) : DARLING_DTAPE_VNON;
+		entry.objtype = darling_objtype_from_mode(lst.st_mode);
 	}
 	if (alist->commonattr & DARLING_ATTR_CMN_OBJTAG) {
 		entry.has_objtag = 1;
@@ -215,7 +225,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	}
 	if (alist->dirattr & DARLING_ATTR_DIR_ENTRYCOUNT) {
 		entry.has_dir_entrycount = 1;
-		if (stat_rv >= 0 && darling_objtype_from_mode(lst.st_mode) == DARLING_DTAPE_VDIR) {
+		if (darling_objtype_from_mode(lst.st_mode) == DARLING_DTAPE_VDIR) {
 			entry.dir_entrycount = darling_getattr_dir_entrycount(fd
 #if HAS_PATH
 				, &vc

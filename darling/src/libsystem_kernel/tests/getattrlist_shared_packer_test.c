@@ -54,6 +54,28 @@ static int check_single(const char* label, struct packed_single* packed, const c
 	return 0;
 }
 
+static int check_name_only(const char* label, struct packed_single* packed, const char* want_name)
+{
+	char* name = ((char*)&packed->name) + packed->name.attr_dataoffset;
+
+	if (packed->length < sizeof(packed->length) + sizeof(packed->name)) {
+		fprintf(stderr, "%s: short packed length %u\n", label, packed->length);
+		return 1;
+	}
+	if (packed->name.attr_dataoffset < 0 ||
+	    (uint32_t)packed->name.attr_dataoffset > packed->length ||
+	    packed->name.attr_length > packed->length - (uint32_t)packed->name.attr_dataoffset) {
+		fprintf(stderr, "%s: name reference out of bounds offset=%d length=%u record=%u\n",
+		    label, packed->name.attr_dataoffset, packed->name.attr_length, packed->length);
+		return 1;
+	}
+	if (packed->name.attr_length != strlen(want_name) + 1 || strcmp(name, want_name) != 0) {
+		fprintf(stderr, "%s: bad name '%s', want '%s'\n", label, name, want_name);
+		return 1;
+	}
+	return 0;
+}
+
 static int check_getattrlist_family(void)
 {
 	const char* path = "/tmp/dar-getattrlist-packer-file";
@@ -169,6 +191,74 @@ static int check_error_paths(void)
 	struct packed_single packed = {0};
 	if (getattrlist(path, &attrs, &packed, sizeof(packed), 0) == 0 || errno != EINVAL) {
 		fprintf(stderr, "getattrlist unsupported attr: rc/errno mismatch errno=%d %s\n", errno, strerror(errno));
+		unlink(path);
+		return 1;
+	}
+
+	/*
+	 * getattrlist(2) resolves the object before packing attributes, so a
+	 * missing object or a non-directory path component fails even when the
+	 * request is ATTR_CMN_NAME only. This is the consumer-visible contract
+	 * Ruby's Dir.glob relies on when it validates a trailing literal.
+	 */
+	struct attrlist name_only = {0};
+	name_only.bitmapcount = ATTR_BIT_MAP_COUNT;
+	name_only.commonattr = ATTR_CMN_NAME;
+
+	memset(&packed, 0, sizeof(packed));
+	if (getattrlist(path, &name_only, &packed, sizeof(packed), 0) != 0) {
+		fprintf(stderr, "getattrlist NAME-only existing: %s\n", strerror(errno));
+		unlink(path);
+		return 1;
+	}
+	if (check_name_only("getattrlist NAME-only existing", &packed, "dar-getattrlist-packer-error-file")) {
+		unlink(path);
+		return 1;
+	}
+
+	char missing[256];
+	char child[256];
+	snprintf(missing, sizeof(missing), "%s-missing", path);
+	snprintf(child, sizeof(child), "%s/child", path);
+	unlink(missing);
+
+	memset(&packed, 0, sizeof(packed));
+	errno = 0;
+	if (getattrlist(missing, &name_only, &packed, sizeof(packed), 0) == 0 || errno != ENOENT) {
+		fprintf(stderr, "getattrlist NAME-only missing: rc/errno mismatch errno=%d %s\n", errno, strerror(errno));
+		unlink(path);
+		unlink(missing);
+		return 1;
+	}
+
+	memset(&packed, 0, sizeof(packed));
+	errno = 0;
+	if (getattrlist(child, &name_only, &packed, sizeof(packed), 0) == 0 || errno != ENOTDIR) {
+		fprintf(stderr, "getattrlist NAME-only child-of-file: rc/errno mismatch errno=%d %s\n", errno, strerror(errno));
+		unlink(path);
+		return 1;
+	}
+
+	memset(&packed, 0, sizeof(packed));
+	errno = 0;
+	if (getattrlistat(AT_FDCWD, child, &name_only, &packed, sizeof(packed), 0) == 0 || errno != ENOTDIR) {
+		fprintf(stderr, "getattrlistat NAME-only child-of-file: rc/errno mismatch errno=%d %s\n", errno, strerror(errno));
+		unlink(path);
+		return 1;
+	}
+
+	/* fgetattrlist(2) keeps the same existence contract for a bad fd. */
+	int goodfd = open(path, O_RDONLY);
+	if (goodfd < 0) {
+		perror("open NAME-only fd");
+		unlink(path);
+		return 1;
+	}
+	close(goodfd);
+	memset(&packed, 0, sizeof(packed));
+	errno = 0;
+	if (fgetattrlist(goodfd, &name_only, &packed, sizeof(packed), 0) == 0 || errno != EBADF) {
+		fprintf(stderr, "fgetattrlist NAME-only bad fd: rc/errno mismatch errno=%d %s\n", errno, strerror(errno));
 		unlink(path);
 		return 1;
 	}
