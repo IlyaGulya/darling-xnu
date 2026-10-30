@@ -4,6 +4,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 
 static int prot_bsd_to_linux(int prot)
 {
@@ -40,14 +41,16 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
 	// if (flags & MAP_STACK)
 	// 	linux_flags |= LINUX_MAP_STACK;
 
-#ifdef __NR_mmap2
 #ifdef __i386__
 	linux_flags |= LINUX_MAP_32BIT;
 #endif
-	ret = (void*) LINUX_SYSCALL6(__NR_mmap2, start, len, linux_prot, linux_flags, fd, pos / 4096);
-#else
-	ret = (void*) LINUX_SYSCALL6(__NR_mmap, start, len, linux_prot, linux_flags, fd, pos);
-#endif
+	struct darling_vm_request request = {
+		.operation = DARLING_VM_MMAP, .address = (uintptr_t)start,
+		.size = len, .protection = linux_prot, .flags = linux_flags, .fd = fd, .offset = pos,
+	};
+	struct darling_vm_result result;
+	int status = darling_vm_operation(&request, &result);
+	ret = status ? (void*)(intptr_t)status : (void*)(uintptr_t)result.address;
 
 	if ((unsigned long)ret > (unsigned long) -4096)
 		ret = (void*)(long) errno_linux_to_bsd((int) ret);
@@ -59,7 +62,11 @@ long sys_munmap(void* addr, unsigned long len)
 {
 	int ret;
 
-	ret = LINUX_SYSCALL2(__NR_munmap, addr, len);
+	struct darling_vm_request request = {
+		.operation = DARLING_VM_UNMAP, .address = (uintptr_t)addr, .size = len,
+	};
+	struct darling_vm_result result;
+	ret = darling_vm_operation(&request, &result);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 
@@ -72,7 +79,12 @@ long sys_mprotect(void* addr, unsigned long len, int prot)
 
 	linux_prot = prot_bsd_to_linux(prot);
 
-	ret = LINUX_SYSCALL3(__NR_mprotect, addr, len, linux_prot);
+	struct darling_vm_request request = {
+		.operation = DARLING_VM_PROTECT, .address = (uintptr_t)addr,
+		.size = len, .protection = linux_prot,
+	};
+	struct darling_vm_result result;
+	ret = darling_vm_operation(&request, &result);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 

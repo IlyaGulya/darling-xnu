@@ -25,6 +25,11 @@ struct elf_calls* elfcalls(void)
 	return _elfcalls;
 }
 
+int darling_vm_operation(const struct darling_vm_request* request, struct darling_vm_result* result)
+{
+	return elfcalls()->vm_operation(request, result);
+}
+
 void native_exit(int ec)
 {
 	// EXIT DECISION PROBE. MEASURED NEED: the workload dies with status 139 (jkilled by SIGSEGV) while NO host signal

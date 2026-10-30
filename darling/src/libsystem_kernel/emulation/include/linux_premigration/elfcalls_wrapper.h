@@ -19,6 +19,7 @@ long native_sysconf(int name);
 void __mldr_postfork_child(void);
 void __mldr_prefork_prepare(void);
 void __mldr_postfork_parent(void);
+int darling_vm_operation(const struct darling_vm_request*, struct darling_vm_result*);
 
 // Native thread wrapping
 void* __darling_thread_create(unsigned long stack_size, unsigned long pthobj_size,

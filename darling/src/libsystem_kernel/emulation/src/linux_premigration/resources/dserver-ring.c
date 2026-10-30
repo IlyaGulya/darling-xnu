@@ -3617,6 +3617,15 @@ static int gr_duplex_pump_once(gr_lane_t* L) {
 	uint32_t op     = cb->duplex_upcall_op;
 	uint32_t parent = cb->duplex_upcall_parent;
 	uint32_t uid    = cb->duplex_upcall_id;
+	if (op == DSERVER_RING_DUPLEX_UPCALL_VM) {
+		struct darling_vm_request request = cb->duplex_vm_request;
+		struct darling_vm_result result;
+		int status = darling_vm_operation(&request, &result);
+		cb->duplex_vm_result = result;
+		gr_duplex_complete(cb, parent, uid, 0, status, 0, 0);
+		gr_wake_server(L);
+		return 1;
+	}
 	if (op == DSERVER_RING_DUPLEX_UPCALL_MUNMAP) {
 		// perf #18 P8 D4: the REAL vm-munmap S2C upcall (mach_port_deallocate of a mapped-region-backed
 		// port drives this). Run the SAME munmap(2) the UDS recvmsg S2C path runs (dserver-rpc-defs.h
@@ -3624,7 +3633,11 @@ static int gr_duplex_pump_once(gr_lane_t* L) {
 		// -- only the transport differs. The reply carries the kernel return_value + errno verbatim.
 		uint64_t addr = cb->duplex_upcall_addr;
 		uint64_t len  = cb->duplex_upcall_len;
-		long call_ret = LINUX_SYSCALL2(__NR_munmap, addr, len);
+		struct darling_vm_request request = {
+			.operation = DARLING_VM_UNMAP, .address = addr, .size = len,
+		};
+		struct darling_vm_result result;
+		long call_ret = darling_vm_operation(&request, &result);
 		int32_t return_value, errno_result;
 		if (call_ret < 0) {
 			return_value = -1;
@@ -3646,7 +3659,13 @@ static int gr_duplex_pump_once(gr_lane_t* L) {
 		uint64_t len  = cb->duplex_upcall_len;
 		uint64_t prot = (uint64_t)cb->duplex_upcall_arg;
 		uint64_t flags = (uint64_t)cb->duplex_upcall_flags;
-		long call_ret = LINUX_SYSCALL6(__NR_mmap, addr, len, prot, flags, (uint64_t)-1, 0);
+		struct darling_vm_request request = {
+			.operation = DARLING_VM_MMAP, .address = addr, .size = len,
+			.protection = prot, .flags = flags, .fd = -1,
+		};
+		struct darling_vm_result result;
+		int vm_status = darling_vm_operation(&request, &result);
+		long call_ret = vm_status ? vm_status : (long)(uintptr_t)result.address;
 		// Linux mmap signals failure as -errno in the return value (not via errno).
 		if (call_ret < 0 && call_ret >= -4095) {
 			// perf#27 #9: the FAILURE arm carries the same (status, errno) pair the UDS S2C path returns, so

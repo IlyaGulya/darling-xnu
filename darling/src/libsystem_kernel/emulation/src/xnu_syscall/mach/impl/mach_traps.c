@@ -567,6 +567,20 @@ kern_return_t clock_sleep_trap_impl(
 	return KERN_FAILURE;
 }
 
+static kern_return_t vm_operation_status(int status, int allocating)
+{
+	switch (-status) {
+		case 0: return KERN_SUCCESS;
+		case LINUX_EACCES: return KERN_PROTECTION_FAILURE;
+		case LINUX_EINVAL: return KERN_INVALID_ARGUMENT;
+		case LINUX_ENOMEM: return allocating ? KERN_NO_SPACE : KERN_INVALID_ADDRESS;
+		case LINUX_EEXIST: return KERN_NO_SPACE;
+		case LINUX_ENOSYS: return KERN_NOT_SUPPORTED;
+		case LINUX_EOPNOTSUPP: return KERN_NOT_SUPPORTED;
+		default: return KERN_FAILURE;
+	}
+}
+
 kern_return_t _kernelrpc_mach_vm_allocate_trap_impl(
 				mach_port_name_t target,
 				mach_vm_offset_t *addr,
@@ -636,12 +650,13 @@ kern_return_t _kernelrpc_mach_vm_deallocate_trap_impl(
 			return KERN_SUCCESS;
 		}
 
-		ret = munmap((void*)address, size);
-
-		if (ret == -1)
-			return KERN_FAILURE;
-
-		return KERN_SUCCESS;
+		struct darling_vm_request request = {
+			.operation = DARLING_VM_UNMAP, .address = address & ~4095ULL,
+			.size = size + (address & 4095),
+		};
+		struct darling_vm_result result;
+		ret = darling_vm_operation(&request, &result);
+		return vm_operation_status(ret, 0);
 	}
 }
 
@@ -653,24 +668,16 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 				vm_prot_t new_protection
 )
 {
-	int prot = 0;
-	int ret;
-
 	if (target != 0 && target != mach_task_self())
 		return MACH_SEND_INVALID_DEST;
-
-	if (new_protection & VM_PROT_READ)
-		prot |= PROT_READ;
-	if (new_protection & VM_PROT_WRITE)
-		prot |= PROT_WRITE;
-	if (new_protection & VM_PROT_EXECUTE)
-		prot |= PROT_EXEC;
-
-	ret = mprotect((void*)address, size, prot);
-	if (ret == -1)
-		return KERN_FAILURE;
-
-	return KERN_SUCCESS;
+	if (address + size < address) return KERN_INVALID_ARGUMENT;
+	struct darling_vm_request request = {
+		.operation = DARLING_VM_MACH_PROTECT, .address = address & ~4095ULL,
+		.size = size ? size + (address & 4095) : 0,
+		.protection = new_protection, .set_maximum = set_maximum,
+	};
+	struct darling_vm_result result;
+	return vm_operation_status(darling_vm_operation(&request, &result), 0);
 }
 
 kern_return_t _kernelrpc_mach_vm_map_trap_impl(
@@ -682,60 +689,18 @@ kern_return_t _kernelrpc_mach_vm_map_trap_impl(
 				vm_prot_t cur_protection
 )
 {
-	// We cannot allocate memory in other processes
 	if (target != 0 && target != mach_task_self())
-		return KERN_FAILURE;
-
-	void* addr;
-	int prot = 0;
-	int posix_flags = MAP_ANON | MAP_PRIVATE;
-
-	if (cur_protection & VM_PROT_READ)
-		prot |= PROT_READ;
-	if (cur_protection & VM_PROT_WRITE)
-		prot |= PROT_WRITE;
-	if (cur_protection & VM_PROT_EXECUTE)
-		prot |= PROT_EXEC;
-
-	if (!(flags & VM_FLAGS_ANYWHERE))
-		posix_flags |= MAP_FIXED;
-	if ((flags >> 24) == VM_MEMORY_REALLOC)
-		addr = (void*)__linux_mremap(((char*)*address) - 0x1000, 0x1000, 0x1000 + size, 0, NULL);
-	else
-		addr = mmap((void*)*address, size, prot, posix_flags, -1, 0);
-	
-	if (addr == MAP_FAILED)
-	{
-		return KERN_FAILURE;
-	}
-	
-	if (mask && ( ((uintptr_t)addr) & mask) != 0)
-	{
-		uintptr_t boundary, q, diff, iaddr;
-		
-		// Alignment was requested, but we couldn't get it the easy way
-		munmap(addr, size);
-		
-		// This may not work for some crazy masks. Consider using __builtin_clz().
-		boundary = mask + 1;
-		
-		iaddr = (uintptr_t)mmap((void*)*address, size + boundary, prot, posix_flags, -1, 0);
-		if (iaddr == (uintptr_t) MAP_FAILED)
-			return KERN_FAILURE;
-		
-		q = (iaddr + (boundary-1)) / boundary * boundary;
-		diff = q - iaddr;
-		
-		if (diff > 0)
-			munmap((void*)iaddr, diff);
-		if (boundary - diff > 0)
-			munmap((void*) (q + size), boundary - diff);
-		
-		addr = (void*) q;
-	}
-
-	*address = (uintptr_t)addr;
-	return KERN_SUCCESS;
+		return MACH_SEND_INVALID_DEST;
+	struct darling_vm_request request = {
+		.operation = DARLING_VM_ANONYMOUS_MAP, .address = *address & ~4095ULL,
+		.size = size, .mask = mask, .flags = flags,
+		.protection = cur_protection, .maximum = VM_PROT_ALL,
+		.inheritance = VM_INHERIT_DEFAULT, .fd = -1,
+	};
+	struct darling_vm_result result;
+	int status = darling_vm_operation(&request, &result);
+	if (!status) *address = result.address;
+	return vm_operation_status(status, 1);
 }
 
 kern_return_t _kernelrpc_mach_port_allocate_trap_impl(

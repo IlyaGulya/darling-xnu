@@ -214,11 +214,14 @@ got_message:
 						__simple_abort();
 					}
 
-#ifdef __NR_mmap2
-					call_ret = (void*)LINUX_SYSCALL(__NR_mmap2, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset / 4096);
-#else
-					call_ret = (void*)LINUX_SYSCALL(__NR_mmap, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
-#endif
+					struct darling_vm_request request = {
+						.operation = DARLING_VM_MMAP, .address = mmap_call->address,
+						.size = mmap_call->length, .protection = mmap_call->protection,
+						.flags = mmap_call->flags, .fd = mmap_call->fd, .offset = mmap_call->offset,
+					};
+					struct darling_vm_result result;
+					int vm_status = darling_vm_operation(&request, &result);
+					call_ret = vm_status ? (uint64_t)(int64_t)vm_status : result.address;
 
 					if (mmap_call->fd >= 0) {
 						close_internal(mmap_call->fd);
@@ -255,7 +258,12 @@ got_message:
 						.errno_result = 0,
 					};
 
-					call_ret = LINUX_SYSCALL2(__NR_munmap, munmap_call->address, munmap_call->length);
+					struct darling_vm_request request = {
+						.operation = DARLING_VM_UNMAP, .address = munmap_call->address,
+						.size = munmap_call->length,
+					};
+					struct darling_vm_result result;
+					call_ret = darling_vm_operation(&request, &result);
 
 					if (call_ret < 0) {
 						reply.return_value = -1;
@@ -287,7 +295,12 @@ got_message:
 						.errno_result = 0,
 					};
 
-					call_ret = LINUX_SYSCALL3(__NR_mprotect, mprotect_call->address, mprotect_call->length, mprotect_call->protection);
+					struct darling_vm_request request = {
+						.operation = DARLING_VM_PROTECT, .address = mprotect_call->address,
+						.size = mprotect_call->length, .protection = mprotect_call->protection,
+					};
+					struct darling_vm_result result;
+					call_ret = darling_vm_operation(&request, &result);
 
 					if (call_ret < 0) {
 						reply.return_value = -1;
@@ -336,6 +349,25 @@ got_message:
 					if (ret < 0) {
 						return ret;
 					}
+				} break;
+
+				case dserver_s2c_msgnum_vm: {
+					if (ret != sizeof(dserver_s2c_call_vm_t)) return -LINUX_EBADMSG;
+					dserver_s2c_call_vm_t* vm_call = out_message->msg_iov->iov_base;
+					dserver_s2c_reply_vm_t reply = {
+						.header.call_number = 0x52cca11,
+						.header.pid = dserver_rpc_hooks_get_pid(),
+						.header.tid = dserver_rpc_hooks_get_tid(),
+						.header.architecture = dserver_rpc_hooks_get_architecture(),
+						.header.s2c_number = dserver_s2c_msgnum_vm,
+					};
+					reply.status = darling_vm_operation(&vm_call->request, &reply.result);
+#ifdef __NR_socketcall
+					ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SENDTO, ((long[6]) { socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length() }));
+#else
+					ret = LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length());
+#endif
+					if (ret < 0) return ret;
 				} break;
 
 				default:
