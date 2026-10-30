@@ -10,6 +10,34 @@
 
 #include <darwintest.h>
 
+
+static void
+workq_count_completion(void *context)
+{
+	__atomic_fetch_add((unsigned int *)context, 1, __ATOMIC_RELAXED);
+}
+
+T_DECL(workq_retirement_reuse, "dispatch work completes before and after idle worker retirement")
+{
+	dispatch_queue_t queue = dispatch_get_global_queue(0, 0);
+	dispatch_group_t group = dispatch_group_create();
+	unsigned int completed = 0;
+	for (unsigned int phase = 0; phase < 3; ++phase) {
+		// Exercise reuse first, then submission after Darling's 15-second park expiry.
+		if (phase == 2) {
+			sleep(16);
+		}
+		for (unsigned int item = 0; item < 128; ++item) {
+			dispatch_group_async_f(group, queue, &completed, workq_count_completion);
+		}
+		long result = dispatch_group_wait(group,
+				dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+		T_ASSERT_EQ(result, 0L, "phase %u finishes all submitted work", phase);
+		T_ASSERT_EQ(__atomic_load_n(&completed, __ATOMIC_RELAXED),
+				(phase + 1) * 128, "phase %u completes every item exactly once", phase);
+	}
+	dispatch_release(group);
+}
 #if !defined(__arm__)
 
 T_GLOBAL_META(T_META_RUN_CONCURRENTLY(true));

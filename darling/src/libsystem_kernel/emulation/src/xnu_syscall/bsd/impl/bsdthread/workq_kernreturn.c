@@ -99,6 +99,7 @@ struct parked_thread
 {
 	int sem, flags;
 	struct wq_kevent_data* event;
+	bool claimed; // protected by workq_parked_lock, independent of wake tokens
 	TAILQ_ENTRY(parked_thread) entries;
 };
 
@@ -192,6 +193,8 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 
 			// Semaphore locked state (wait for wakeup)
 			me.sem = 0;
+			me.event = NULL;
+			me.claimed = false;
 
 			// extract initial flags
 			// (in case we only get created and used once and then terminate; `_pthread_wqthread` requires a valid `flags` argument)
@@ -221,7 +224,7 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 				// and remove us from the queue if not.
 				libsimple_lock_lock(&workq_parked_lock);
 	
-				if (me.sem > 0)
+				if (me.claimed)
 				{
 					libsimple_lock_unlock(&workq_parked_lock);
 					goto wakeup;
@@ -303,6 +306,7 @@ resume_thread: // we want the thread to resume, but it might be just to die
 
 					// Dequeue
 					TAILQ_REMOVE(&workq_parked_head, thread, entries);
+					thread->claimed = true;
 
 					// Resume the thread
 					sem_up(&thread->sem);
@@ -356,34 +360,52 @@ resume_thread: // we want the thread to resume, but it might be just to die
 
 int sem_down(int* sem, int timeout)
 {
-	int result;
-	struct timespec ts = { timeout, 0 };
+	struct timespec deadline;
+	bool have_deadline = false;
 
-try_again:
-	result = __sync_add_and_fetch(sem, -1);
-	if (result < 0)
-	{
-		*sem = -1;
-		result = __linux_futex(sem, FUTEX_WAIT, -1, (timeout != -1) ? &ts : NULL, 0, 0);
+	for (;;) {
+		int count = __atomic_load_n(sem, __ATOMIC_RELAXED);
+		while (count > 0) {
+			if (__atomic_compare_exchange_n(sem, &count, count - 1, false,
+					__ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+				return 1;
+		}
 
-		if (result == -1)
+		struct timespec remaining;
+		if (timeout != -1) {
+			struct timespec now;
+			if (LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &now) < 0)
+				__simple_abort();
+			if (!have_deadline) {
+				deadline = now;
+				deadline.tv_sec += timeout;
+				have_deadline = true;
+			}
+			remaining.tv_sec = deadline.tv_sec - now.tv_sec;
+			remaining.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+			if (remaining.tv_nsec < 0) {
+				remaining.tv_nsec += 1000000000;
+				--remaining.tv_sec;
+			}
+			if (remaining.tv_sec < 0 ||
+					(remaining.tv_sec == 0 && remaining.tv_nsec == 0))
+				return 0;
+		}
+
+		int result = __linux_futex_reterr(sem, FUTEX_WAIT, 0,
+				timeout == -1 ? NULL : &remaining, NULL, 0);
+		if (result == -ETIMEDOUT)
 			return 0;
-
-		goto try_again;
+		if (result < 0 && result != -EAGAIN && result != -EINTR)
+			__simple_abort();
 	}
-
-	return 1;
 }
 
 void sem_up(int* sem)
 {
-	int result;
-	result = __sync_add_and_fetch(sem, 1);
-	if (result == 0)
-	{
-		*sem = 1;
-		__linux_futex(sem, FUTEX_WAKE, 1, NULL, 0, 0);
-	}
+	__atomic_fetch_add(sem, 1, __ATOMIC_RELEASE);
+	// Every post may serve a distinct waiter, even if another token is unconsumed.
+	__linux_futex_reterr(sem, FUTEX_WAKE, 1, NULL, NULL, 0);
 }
 
 #define __PTHREAD_PRIORITY_CBIT_USER_INTERACTIVE 0x20
