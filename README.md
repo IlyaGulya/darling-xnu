@@ -69,3 +69,8 @@ Anonymous lane-catalog pages use Linux `mmap2` where provided. On i386,
 `old_mmap` takes an argument-block pointer rather than six register arguments.
 Management-plane requests identify i386 with architecture value 1, including
 native 32-bit loaders and 32-bit guests hosted by the 64-bit loader.
+
+Loader reattachment may reuse a canonical process doorbell already delivered
+by the FD courier. An accepted attach need not carry a fresh descriptor; the
+loader must resolve the existing owned descriptor and reject only a genuinely
+missing doorbell.
