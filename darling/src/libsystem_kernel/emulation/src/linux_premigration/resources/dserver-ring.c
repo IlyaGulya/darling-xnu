@@ -30,6 +30,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/network/recvmsg.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/resources/dserver-ring.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
@@ -932,7 +933,10 @@ static int gr_fd_courier_send_envelope(int sock, uint64_t token, uint32_t kind, 
 	envelope.kind = kind;
 	envelope.fd_count = 1;
 
-	char control[24];
+	// Use the same native Linux ancillary ABI as the generated RPC wrappers
+	// (resources/dserver-rpc-defs.h) and mldr's CMSG_SPACE/CMSG_LEN sender.
+	// A 20-byte cmsg_len means TWO descriptors on i386, not one.
+	char control[LINUX_CMSG_SPACE(sizeof(int))] __attribute__((aligned(sizeof(unsigned long))));
 	unsigned long zero;
 	for (zero = 0; zero < sizeof(control); ++zero) {
 		control[zero] = 0;
@@ -965,7 +969,7 @@ static int gr_fd_courier_send_envelope(int sock, uint64_t token, uint32_t kind, 
 		int level;
 		int type;
 	}* cmsg = (struct gr_courier_cmsghdr*)control;
-	cmsg->len = (unsigned long)(16u + sizeof(int));
+	cmsg->len = LINUX_CMSG_LEN(sizeof(int));
 	cmsg->level = GR_FD_COURIER_SOL_SOCKET;
 	cmsg->type = GR_FD_COURIER_SCM_RIGHTS;
 	int* cmsg_fd = (int*)((char*)control + sizeof(*cmsg));
@@ -1131,7 +1135,7 @@ static int gr_fd_courier_store(uint64_t token, int fd) {
 // consumed, 0 when nothing was available (non-blocking), -1 when the connection is gone.
 static int gr_fd_courier_recv_once(int sock, int wait) {
 	struct dserver_fd_courier_message envelope;
-	char control[64];
+	char control[64] __attribute__((aligned(sizeof(unsigned long))));
 	unsigned long i;
 	for (i = 0; i < sizeof(control); ++i) {
 		control[i] = 0;
@@ -1173,7 +1177,7 @@ static int gr_fd_courier_recv_once(int sock, int wait) {
 			int level;
 			int type;
 		}* cmsg = (struct gr_recv_cmsghdr*)control;
-		if (cmsg->len >= 16u + sizeof(int) && cmsg->level == GR_FD_COURIER_SOL_SOCKET && cmsg->type == GR_FD_COURIER_SCM_RIGHTS) {
+		if (cmsg->len >= LINUX_CMSG_LEN(sizeof(int)) && cmsg->level == GR_FD_COURIER_SOL_SOCKET && cmsg->type == GR_FD_COURIER_SCM_RIGHTS) {
 			int* came = (int*)((char*)control + sizeof(*cmsg));
 			LINUX_SYSCALL(__NR_close, *came);
 			++gr_fd_courier_receive_dropped;
@@ -1185,7 +1189,7 @@ static int gr_fd_courier_recv_once(int sock, int wait) {
 		int level;
 		int type;
 	}* cmsg = (struct gr_recv_cmsghdr*)control;
-	if (cmsg->len < 16u + sizeof(int) || cmsg->level != GR_FD_COURIER_SOL_SOCKET || cmsg->type != GR_FD_COURIER_SCM_RIGHTS) {
+	if (cmsg->len < LINUX_CMSG_LEN(sizeof(int)) || cmsg->level != GR_FD_COURIER_SOL_SOCKET || cmsg->type != GR_FD_COURIER_SCM_RIGHTS) {
 		// A bundle with no descriptor is malformed for this direction: the token would resolve to
 		// nothing, so the whole message is refused rather than stored.
 		++gr_fd_courier_receive_dropped;
