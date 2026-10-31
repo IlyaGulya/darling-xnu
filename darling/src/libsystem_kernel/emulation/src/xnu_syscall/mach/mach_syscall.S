@@ -42,8 +42,8 @@ __darling_mach_syscall_exit:
 #elif defined(__i386__)
 
 #define copy_arg(off) \
-	movl	8+off(%esp), %ecx ;\
-	movl	%ecx, -56+off(%esp)
+	movl	12+off(%ebp), %ecx ;\
+	movl	%ecx, off(%esp)
 
 __darling_mach_syscall:
 	cmpl	$0, %eax
@@ -52,6 +52,12 @@ __darling_mach_syscall:
 Lpositive:
 Lentry_hook:
 	.space 7, 0x90
+	# Keep both return slots and the original argument frame intact.
+	# Align independently of the syscall stub's local stack reservation.
+	pushl	%ebp
+	movl	%esp, %ebp
+	andl	$-16, %esp
+	subl	$64, %esp	# fourteen argument words, esp%16=0 before C calls
 	calll	1f
 1:
 	popl	%ecx
@@ -77,17 +83,17 @@ Lentry_hook:
 	copy_arg(48)
 	copy_arg(52)
 
-	subl	$56, %esp
+	# Arguments start after both return slots: 12(%ebp).
 	call	*%eax
-	addl	$56, %esp
+	leave
 .std_ret:
 Lexit_hook:
 	.space 7, 0x90
 	ret
 .no_sys:
-	pushl	%ecx
+	movl	%ecx, (%esp)
 	call	___unknown_mach_syscall
-	addl	$4, %esp
+	leave
 	jmp .std_ret
 
 	.section        __IMPORT,__pointers,non_lazy_symbol_pointers

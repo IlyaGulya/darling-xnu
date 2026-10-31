@@ -93,12 +93,19 @@ __darling_bsd_syscall_exit:
 #elif defined(__i386__)
 
 #define copy_arg(off) \
-	movl	8+off(%esp), %ecx ;\
-	movl	%ecx, -56+off(%esp)
+	movl	12+off(%ebp), %ecx ;\
+	movl	%ecx, off(%esp)
 
 __darling_bsd_syscall:
 Lentry_hook:
 	.space 7, 0x90
+	# The syscall stub and dispatcher each have a return slot. Custom
+	# stubs may also reserve locals, so retain the incoming frame rather
+	# than assuming its alignment. Darwin i386 C calls require esp%16=0.
+	pushl	%ebp
+	movl	%esp, %ebp
+	andl	$-16, %esp
+	subl	$64, %esp	# fourteen argument words plus alignment padding
 	calll	1f
 1:
 	popl	%ecx
@@ -123,17 +130,17 @@ Lentry_hook:
 	copy_arg(44)
 	copy_arg(48)
 	copy_arg(52)
-	subl	$56, %esp
+	# Arguments start after both return slots: 12(%ebp).
 	call	*%eax
-	addl	$56, %esp
+	leave
 .std_ret:
 Lexit_hook:
 	.space 7, 0x90
 	ret
 .no_sys:
-	pushl	%ecx
+	movl	%ecx, (%esp)
 	call	___unknown_syscall
-	addl	$4, %esp
+	leave
 	jmp .std_ret
 
 	.section        __IMPORT,__pointers,non_lazy_symbol_pointers

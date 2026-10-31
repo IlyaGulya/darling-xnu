@@ -26,10 +26,15 @@ __darling_machdep_syscall:
 #elif defined(__i386__)
 
 #define copy_arg(off) \
-	movl	8+off(%esp), %ecx ;\
-	movl	%ecx, -24+off(%esp)
+	movl	12+off(%ebp), %ecx ;\
+	movl	%ecx, off(%esp)
 
 __darling_machdep_syscall:
+	# Preserve the incoming syscall frame and align every C dispatch.
+	pushl	%ebp
+	movl	%esp, %ebp
+	andl	$-16, %esp
+	subl	$32, %esp	# six argument words plus alignment padding
 	calll	1f
 1:
 	popl	%ecx
@@ -46,14 +51,14 @@ __darling_machdep_syscall:
 	copy_arg(12)
 	copy_arg(16)
 	copy_arg(20)
-	subl	$24, %esp
+	# Arguments start after both return slots: 12(%ebp).
 	call	*%eax
-	addl	$24, %esp
+	leave
 	ret
 .no_sys:
-	pushl	%ecx
+	movl	%ecx, (%esp)
 	call	___unknown_syscall_machdep
-	addl	$4, %esp
+	leave
 	ret
 
 	.section        __IMPORT,__pointers,non_lazy_symbol_pointers
