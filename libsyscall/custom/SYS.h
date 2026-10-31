@@ -61,15 +61,26 @@
 
 #ifdef DARLING
 	#define UNIX_SYSCALL_SYSENTER		call __darling_bsd_syscall
+	/*
+	 * The emulation dispatcher returns raw negative errno, not Darwin's
+	 * positive errno with carry set. Translate only in public wrappers:
+	 * private raw-return callers (for example ulock) need the original value.
+	 * Match the x86_64 error interval and preserve edx for wide results.
+	 */
+	#define UNIX_SYSCALL_ERROR_CHECK		\
+		cmpl $-4095, %eax			;\
+		jb 2f					;\
+		negl %eax
 #else
 	#define UNIX_SYSCALL_SYSENTER		call __sysenter_trap
+	#define UNIX_SYSCALL_ERROR_CHECK		jnb 2f
 #endif
 #define UNIX_SYSCALL(name, nargs)			\
 	.globl	tramp_cerror				;\
 LEAF(_##name, 0)					;\
 	movl	$ SYS_##name, %eax			;\
 	UNIX_SYSCALL_SYSENTER				;\
-	jnb	2f					;\
+	UNIX_SYSCALL_ERROR_CHECK				;\
 	BRANCH_EXTERN(tramp_cerror)  			;\
 2:
 
@@ -78,7 +89,7 @@ LEAF(_##name, 0)					;\
 LEAF(_##name, 0)					;\
 	movl	$ SYS_##name, %eax			;\
 	UNIX_SYSCALL_TRAP				;\
-	jnb	2f					;\
+	UNIX_SYSCALL_ERROR_CHECK				;\
 	BRANCH_EXTERN(tramp_cerror)  			;\
 2:
 
@@ -86,14 +97,14 @@ LEAF(_##name, 0)					;\
 #define UNIX_SYSCALL_NONAME(name, nargs, cerror)			\
 	movl	$(SYS_##name | (__SYSCALL_32BIT_ARG_BYTES << I386_SYSCALL_ARG_BYTES_SHIFT)), %eax		;\
 	UNIX_SYSCALL_SYSENTER					;\
-	jnb	2f						;\
+	UNIX_SYSCALL_ERROR_CHECK					;\
 	BRANCH_EXTERN(tramp_##cerror)				;\
 2:
 #else /* __SYSCALL_32BIT_ARG_BYTES < 4 || > 20 */
 #define UNIX_SYSCALL_NONAME(name, nargs, cerror)	\
 	movl	$ SYS_##name, %eax			;\
 	UNIX_SYSCALL_SYSENTER				;\
-	jnb	2f					;\
+	UNIX_SYSCALL_ERROR_CHECK				;\
 	BRANCH_EXTERN(tramp_##cerror)			;\
 2:
 #endif
@@ -102,7 +113,7 @@ LEAF(_##name, 0)					;\
 	.globl	tramp_cerror_nocancel			;\
 	movl	$ SYS_##name, %eax			;\
 	UNIX_SYSCALL_TRAP				;\
-	jnb	2f					;\
+	UNIX_SYSCALL_ERROR_CHECK				;\
 	BRANCH_EXTERN(tramp_cerror_nocancel) 		;\
 2:
 
