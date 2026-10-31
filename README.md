@@ -85,3 +85,18 @@ Loader reattachment may reuse a canonical process doorbell already delivered
 by the FD courier. An accepted attach need not carry a fresh descriptor; the
 loader must resolve the existing owned descriptor and reject only a genuinely
 missing doorbell.
+
+The descriptor courier uses the native Linux ancillary ABI on each architecture.
+`LINUX_CMSG_LEN` and `LINUX_CMSG_SPACE` describe exactly one `SCM_RIGHTS`
+descriptor: length/space are 16/16 bytes on i386 and 20/24 bytes on x86_64.
+The packed courier envelope is unchanged. Descriptor-count admission and
+transport failures remain enforced; a malformed bundle cannot fall back to a
+successful retired RPC socket.
+
+## i386 native syscall entry
+
+BSD, Mach and machdep dispatchers align the outgoing C-call stack to 16 bytes
+without changing the guest's cdecl argument order. Their saved frame restores
+the exact incoming stack and frame pointers while retaining the `EAX`/`EDX`
+return value and the ABI-preserved registers. Unknown-call handlers obey the
+same alignment rule. Workqueue upcall-stack restoration is a separate contract.
