@@ -100,6 +100,22 @@ long sys_fcntl_nocancel(int fd, int cmd, long arg)
 	{
 		case F_CHECK_LV:
 			return 0;
+		case F_SETNOSIGPIPE:
+		case F_GETNOSIGPIPE:
+			/*
+			 * Darwin defines these commands, Linux has no socket
+			 * equivalent. Validate the descriptor as fcntl normally
+			 * does, then take the existing unsupported-command route
+			 * instead of claiming the option was stored.
+			 */
+#ifdef __NR_fcntl64
+			ret = LINUX_SYSCALL(__NR_fcntl64, fd, LINUX_F_GETFD, 0);
+#else
+			ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFD, 0);
+#endif
+			if (ret < 0)
+				return errno_linux_to_bsd(ret);
+			return -EINVAL;
 		case F_SETFD:
 			if (arg & ~FD_CLOEXEC)
 				return -EINVAL;

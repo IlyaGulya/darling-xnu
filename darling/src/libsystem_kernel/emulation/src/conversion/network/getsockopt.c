@@ -78,7 +78,16 @@ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
 			case BSD_SO_LINGER_SEC:
 				*optname = LINUX_SO_LINGER; break;
 			case BSD_SO_NOSIGNAL:
-				*optname = 0; break; // FIXME: send() with MSG_NOSIGNAL...
+				/*
+				 * Linux has no SO_NOSIGPIPE and the emulation keeps no
+				 * state for it. Do not claim success: pass the option
+				 * through so the host reports EBADF for a bad
+				 * descriptor, ENOTSOCK for a non-socket, and
+				 * ENOPROTOOPT for a socket in the kernel's own order.
+				 * Callers that need the per-send guarantee pass the
+				 * MSG_NOSIGNAL flag instead.
+				 */
+				break;
 			default:
 				return -EINVAL;
 		}
