@@ -15,9 +15,13 @@ long long sys_lseek(int fd, long long offset, int whence)
 		return ret < 0 ? errno_linux_to_bsd(ret) : ret;
 #endif
 
-#ifdef SYS__llseek
+#ifdef __NR__llseek
+	/* Linux i386 _llseek takes high and low words, in that order. Cast
+	 * before shifting so the high word is not discarded (or shifted by
+	 * the width of unsigned int). Keep the full result in roff.
+	 */
 	long long roff;
-	ret = LINUX_SYSCALL(__NR__llseek, fd, (unsigned int)offset >> 32,
+	ret = LINUX_SYSCALL(__NR__llseek, fd, (unsigned int)((unsigned long long)offset >> 32),
 			(unsigned int)offset, &roff, whence);
 
 	if (ret >= 0)

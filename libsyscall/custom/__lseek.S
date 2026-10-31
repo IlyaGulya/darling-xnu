@@ -34,7 +34,26 @@ __SYSCALL(___lseek, lseek, 3)
 
 #elif defined(__i386__)
 
+#ifdef DARLING
+/*
+ * sys_lseek returns a signed 64-bit result, including sign-extended errno.
+ * Unlike ordinary int-return handlers, its high word is meaningful: valid
+ * sparse-file offsets can have a low word in the negative-errno interval.
+ */
+LEAF(___lseek, 0)
+	movl $SYS_lseek, %eax
+	call __darling_bsd_syscall
+	cmpl $-1, %edx
+	jne 2f
+	cmpl $-4095, %eax
+	jb 2f
+	negl %eax
+	BRANCH_EXTERN(tramp_cerror_nocancel)
+2:
+	ret
+#else
 __SYSCALL_INT(___lseek, lseek, 3)
+#endif
 
 #elif defined(__arm__)
 

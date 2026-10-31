@@ -65,7 +65,10 @@
 	 * The emulation dispatcher returns raw negative errno, not Darwin's
 	 * positive errno with carry set. Translate only in public wrappers:
 	 * private raw-return callers (for example ulock) need the original value.
-	 * Match the x86_64 error interval and preserve edx for wide results.
+	 * Match the x86_64 error interval for word-sized results. INT selects
+	 * an entry mechanism, not a result width: ordinary int handlers need
+	 * not define edx. The genuinely wide lseek result is checked separately
+	 * in __lseek.S using both words of its signed 64-bit return.
 	 */
 	#define UNIX_SYSCALL_ERROR_CHECK		\
 		cmpl $-4095, %eax			;\
