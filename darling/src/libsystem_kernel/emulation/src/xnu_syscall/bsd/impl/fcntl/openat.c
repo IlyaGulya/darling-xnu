@@ -200,11 +200,24 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 	/* Only the planner's captured non-symlink inode may be followed through
-	 * a procfs magic link. Managed namespace leaves stay nofollow; unmanaged
-	 * read-only opens retain their original native flag semantics. */
+	 * a procfs magic link. Managed namespace leaves stay nofollow: their
+	 * resolution and effect are namespace-authoritative, so a post-resolution
+	 * symlink swap must not be followed.
+	 *
+	 * UNMANAGED (HOST) paths keep the guest's own native flag semantics. They
+	 * are outside union authority (the EXIT_PATH escape hatch, including
+	 * /proc), and vchroot_expand has already applied the guest's follow policy
+	 * while deliberately leaving procfs magic links unresolved (a link target
+	 * such as "pipe:[N]" is not a pathname). Forcing O_NOFOLLOW onto such a
+	 * leaf changes XNU open semantics: tee's
+	 * O_WRONLY|O_CREAT|O_TRUNC of /dev/fd/N (a symlink chain to
+	 * /proc/self/fd/N, whose final component is the magic link) failed ELOOP
+	 * instead of reopening the inherited pipe. The pre-EUNION path performed
+	 * this open without O_NOFOLLOW, and an unmanaged leaf has no union
+	 * namespace entry to protect from a swap. */
 	if (mutation.flags & EUNION_MUTATION_PINNED_PATH)
 		linux_flags &= ~LINUX_O_NOFOLLOW;
-	else if (mutation.managed || mutating)
+	else if (mutation.managed)
 		linux_flags |= LINUX_O_NOFOLLOW;
 #else
 	ret = vchroot_expand(&vc);
