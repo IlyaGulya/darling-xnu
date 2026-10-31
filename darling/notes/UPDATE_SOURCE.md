@@ -16,3 +16,10 @@ ln -s -t libsyscall/Platforms/MacOSX ../../../darling/src/libsystem_kernel/extra
 ln -s -t libsyscall ../gen/bsdsyscalls
 ln -s -t libsyscall ../darling/src/libsystem_kernel/extra/nolegacy.h
 ```
+
+Normal CMake builds generate BSD syscall stubs in the build tree from
+`bsd/kern/syscalls.master`, `libsyscall/custom`, and `libsyscall/Platforms`
+using `libsyscall/xcodescripts/create-syscalls.pl`. The generator copies
+`custom/SYS.h` beside the generated assembly, so edit that authoritative
+header, not the historical `gen/bsdsyscalls` snapshot. Changes to these
+inputs regenerate the stubs for both public libsystem_kernel and static dyld.

@@ -730,6 +730,40 @@ set(syscall_sources
 	bsdsyscalls/_writev.S
 )
 
+# Generate the wrappers and their quoted SYS.h together from the authoritative
+# custom sources. The checked-in gen/ snapshot is not a build input: otherwise
+# changes to custom/SYS.h never reach either libsystem_kernel or static dyld.
+set(syscall_stub_dir "${CMAKE_CURRENT_BINARY_DIR}/bsdsyscalls")
+set(syscall_stub_outputs "")
+set(syscall_build_sources "")
+foreach(source IN LISTS syscall_sources)
+	if(source MATCHES "^bsdsyscalls/")
+		set(source "${CMAKE_CURRENT_BINARY_DIR}/${source}")
+		list(APPEND syscall_stub_outputs "${source}")
+	endif()
+	list(APPEND syscall_build_sources "${source}")
+endforeach()
+set(syscall_sources ${syscall_build_sources})
+file(GLOB_RECURSE syscall_stub_inputs CONFIGURE_DEPENDS
+	"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/custom/*"
+	"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/Platforms/*"
+)
+add_custom_command(
+	OUTPUT ${syscall_stub_outputs}
+	COMMAND "${CMAKE_COMMAND}" -E make_directory "${syscall_stub_dir}"
+	COMMAND "${CMAKE_COMMAND}" -E env "ARCHS=arm64 i386 x86_64 ppc"
+		"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/xcodescripts/create-syscalls.pl"
+		"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/../bsd/kern/syscalls.master"
+		"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/custom"
+		"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/Platforms"
+		MacOSX "${syscall_stub_dir}"
+	DEPENDS ${syscall_stub_inputs}
+		"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/xcodescripts/create-syscalls.pl"
+		"${CURRENT_SOURCE_DIR_NO_SYMLINKS}/../bsd/kern/syscalls.master"
+	VERBATIM
+)
+add_custom_target(libsyscall_generate_bsd_stubs DEPENDS ${syscall_stub_outputs})
+
 set_source_files_properties(${syscall_legacy_sources} PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE -U__DARWIN_UNIX03 -D__DARWIN_UNIX03=0 -U__DARWIN_C_LEVEL")
 set_source_files_properties(wrappers/legacy/select-pre1050.c PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE -DSYSCALL_PRE1050")
 set_source_files_properties(wrappers/cancelable/select-cancel.c PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE")
@@ -762,6 +796,7 @@ add_dependencies(libsyscall_64
 
 add_darling_object_library(libsyscall ${syscall_sources})
 add_dependencies(libsyscall
+	libsyscall_generate_bsd_stubs
 	libsyscall_generate_mig_headers
 	libsyscall_generate_mig_internal_headers
 )
