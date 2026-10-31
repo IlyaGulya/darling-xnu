@@ -5,6 +5,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#include <darlingserver/anonymous-vm.h>
 
 static int prot_bsd_to_linux(int prot)
 {
