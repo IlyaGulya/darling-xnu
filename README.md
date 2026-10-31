@@ -38,6 +38,14 @@ stack. Ordinary paths, missing files and the existing descriptor/flag semantics
 retain their normal behavior. This also lets pathname-probing consumers reject
 oversized non-path input without preventing their subsequent content parser.
 
+Path resolution's native stat producer must match its buffer layout:
+`struct linux_stat` is Linux `stat64` on i386, so native component and
+case-corrected symlink inspection use `lstat64`, not legacy `lstat`.
+The x86_64 native `lstat` layout remains unchanged. Union directory callbacks
+return native errors unchanged; only successful inspection yields a directory
+or non-directory classification. Public Darwin wrappers translate the raw
+negative error separately into `-1` and thread-local `errno`.
+
 ## Memory advice capability contract
 
 The Linux-backed `madvise` implementation dispatches the implemented Darwin

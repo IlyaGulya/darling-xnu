@@ -361,7 +361,10 @@ static int eunion_host_path(const char* root, int root_len, const char* guest, c
 
 static int eunion_lstat(const char* host, stat_t* st)
 {
-	#if defined(__NR_lstat)
+	/* stat_t is Linux stat64 on i386, not the legacy __NR_lstat layout. */
+	#if defined(__NR_lstat64) && !defined(TEST)
+		return LINUX_SYSCALL(__NR_lstat64, host, st);
+	#elif defined(__NR_lstat)
 		return LINUX_SYSCALL(__NR_lstat, host, st);
 	#elif defined(__NR_newfstatat)
 		return LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, host, st, LINUX_AT_SYMLINK_NOFOLLOW);
@@ -1031,8 +1034,9 @@ static int eunion_resolver_path_kind(void* context, const char* host)
 {
 	stat_t st;
 	(void)context;
-	if (eunion_lstat(host, &st) < 0)
-		return -LINUX_ENOENT;
+	int status = eunion_lstat(host, &st);
+	if (status < 0)
+		return status;
 	return (st.st_mode & LINUX_S_IFMT) == LINUX_S_IFDIR
 		? EUNION_RESOLVER_DIRECTORY
 		: EUNION_RESOLVER_NON_DIRECTORY;
@@ -1778,7 +1782,9 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 				if (!ctxt->unknown_component)
 				{
 					stat_t st;
-					#if defined(__NR_lstat)
+					#if defined(__NR_lstat64) && !defined(TEST)
+						int status = LINUX_SYSCALL(__NR_lstat64, ctxt->current_path, &st);
+					#elif defined(__NR_lstat)
 						int status = LINUX_SYSCALL(__NR_lstat, ctxt->current_path, &st);
 					#else
 						#if __NR_newfstatat
@@ -1902,7 +1908,9 @@ done_getdents:
 						{
 							// Case correction can reveal a symlink. Inspect the corrected
 							// name before applying the normal guest follow policy below.
-							#if defined(__NR_lstat)
+							#if defined(__NR_lstat64) && !defined(TEST)
+								status = LINUX_SYSCALL(__NR_lstat64, ctxt->current_path, &st);
+							#elif defined(__NR_lstat)
 								status = LINUX_SYSCALL(__NR_lstat, ctxt->current_path, &st);
 							#elif defined(__NR_newfstatat)
 								status = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, ctxt->current_path, &st, LINUX_AT_SYMLINK_NOFOLLOW);
