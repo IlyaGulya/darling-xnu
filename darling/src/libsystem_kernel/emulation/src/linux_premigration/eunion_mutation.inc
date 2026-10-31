@@ -616,6 +616,15 @@ int vchroot_mutation_prepare(struct eunion_mutation* tx, struct vchroot_expand_a
 		tx->original_staged = 1; tx->marker_staged = 3;
 		__simple_snprintf(args->path, sizeof(args->path), "/proc/self/fd/%d/%s", tx->work_fd, tx->stage);
 	}
+	/* With no resolver lower name to hide, rmdir itself is the namespace
+	 * commit. Do not require a preceding rename into .union-work: an
+	 * underlying overlay may legitimately reject renaming an inherited
+	 * directory with EXDEV while supporting its removal. The retained
+	 * parent and namespace pin above still authorize the native operation,
+	 * and finish publishes fd detachment only after native success.
+	 * Lower-present removal still needs the reversible whiteout protocol. */
+	if (tx->intent == EUNION_INTENT_REMOVE_DIRECTORY && !tx->lower_present)
+		goto prepared;
 	if (tx->intent == EUNION_INTENT_REMOVE_FILE || tx->intent == EUNION_INTENT_REMOVE_DIRECTORY) {
 		status = eunion_mutation_work(tx);
 		if (status < 0) return eunion_mutation_fail(tx, status);
