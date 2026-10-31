@@ -216,6 +216,7 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
 	register void* arg4 asm("edx") = item;
 	register int   arg5 asm("edi") = reuse;
 	register int   arg6 asm("esi") = nevents;
+	__typeof__(wqueue_entry_point) entry = wqueue_entry_point;
 #endif
 
 #if __x86_64__
@@ -235,17 +236,19 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
 	);
 #elif __i386__
 	__asm__ __volatile__ (
-		// The i386 kernel upcall uses the same aligned allocation top.
-		// The entry operand names the global, never an abandoned stack slot.
+		// Six argument registers leave no spare register for PIC global addressing.
+		// Load the saved entry from the old frame before replacing ebp or esp.
+		// This jump never returns; _start_wqthread builds its own sentinel frame.
+		"movl %[wqueue_entry_point], %%ebp\n"
 		"movl %%eax, %%esp\n"
 		"andl $-16, %%esp\n"
-		"jmpl *%[wqueue_entry_point]\n"
+		"jmpl *%%ebp\n"
 		::
 		// `_start_wqthread` does not follow the i386 calling conventions
 		// for arguments. Instead of storing the arguments into the stack, 
 		// the arguments are stored in the registers.
 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
-		[wqueue_entry_point] "m"(wqueue_entry_point)
+		[wqueue_entry_point] "m"(entry)
 	);
 #else
 	#error "Missing assembly for architecture"

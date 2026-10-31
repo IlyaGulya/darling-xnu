@@ -21,6 +21,9 @@ pthread allocation top, matching the vendored libpthread kernel's
 `workq_set_register_state`. The third entry argument remains the stack's low
 address. Reusing a worker must discard its previous return/park frames rather
 than accumulating them until a normal consumer reaches the guard page.
+The i386 trampoline loads its entry pointer from the old frame before replacing
+the frame/stack pointers, preserving all six argument registers without a
+seventh PIC-addressing register or an operand relative to the discarded stack.
 
 The `workq_retirement_reuse` case in `tests/workq_sigprof.c` checks consumer-visible
 dispatch completion and exact item counts across reuse and idle retirement. It is
