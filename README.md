@@ -46,6 +46,14 @@ return native errors unchanged; only successful inspection yields a directory
 or non-directory classification. Public Darwin wrappers translate the raw
 negative error separately into `-1` and thread-local `errno`.
 
+An upper-visible directory with no runtime-lower counterpart is removed by
+native `rmdir` under exclusive namespace admission, without a preliminary
+staging rename. A prefix's overlay may reject inherited-directory rename with
+`EXDEV` while supporting empty-directory removal and ordinary `mv` fallback.
+Retained-parent and inode checks precede removal; descriptor detachment is
+published only after native success. Runtime-lower names retain the reversible
+staging and whiteout protocol.
+
 ## Memory advice capability contract
 
 The Linux-backed `madvise` implementation dispatches the implemented Darwin
