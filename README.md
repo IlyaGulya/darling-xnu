@@ -16,6 +16,12 @@ one monotonic deadline across interrupted or spurious futex wakes. Parked-worker
 claims are serialized with list removal, independently of the wake token, so a
 timeout cannot retire a worker already assigned new work.
 
+Each workqueue upcall also restores the stack pointer to the 16-byte-aligned
+pthread allocation top, matching the vendored libpthread kernel's
+`workq_set_register_state`. The third entry argument remains the stack's low
+address. Reusing a worker must discard its previous return/park frames rather
+than accumulating them until a normal consumer reaches the guard page.
+
 The `workq_retirement_reuse` case in `tests/workq_sigprof.c` checks consumer-visible
 dispatch completion and exact item counts across reuse and idle retirement. It is
 a guest runtime smoke test, not a deterministic reproducer of every race schedule.

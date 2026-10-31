@@ -220,9 +220,13 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
 
 #if __x86_64__
 	__asm__ __volatile__ (
-		// `_start_wqthread` does not expect the stack to be aligned (using the 
-		// call instruction will add the return address to the stack, causing 
-		// it to be aligned).
+		// Match libpthread/kern/kern_support.c:workq_set_register_state:
+		// every upcall starts at the aligned pthread allocation top, not
+		// below the previous worker's workq_kernreturn frames. arg3 remains
+		// the stack's LOW address for _pthread_wqthread initialization.
+		// No stack-relative operands may be used after replacing rsp.
+		"movq %%rdi, %%rsp\n"
+		"andq $-16, %%rsp\n"
 		"jmpq *%[wqueue_entry_point]\n"
 		::
 		// Arguments follow the usual x86_64 calling conventions.
@@ -231,14 +235,17 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
 	);
 #elif __i386__
 	__asm__ __volatile__ (
-		// `_start_wqthread` does not expect the stack to be aligned.
+		// The i386 kernel upcall uses the same aligned allocation top.
+		// The entry operand names the global, never an abandoned stack slot.
+		"movl %%eax, %%esp\n"
+		"andl $-16, %%esp\n"
 		"jmpl *%[wqueue_entry_point]\n"
 		::
 		// `_start_wqthread` does not follow the i386 calling conventions
 		// for arguments. Instead of storing the arguments into the stack, 
 		// the arguments are stored in the registers.
 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
-		[wqueue_entry_point] "rmi"(wqueue_entry_point)
+		[wqueue_entry_point] "m"(wqueue_entry_point)
 	);
 #else
 	#error "Missing assembly for architecture"
