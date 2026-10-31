@@ -52,3 +52,14 @@ must either actually zero the selected bytes or fail honestly without changing
 them; unknown advice must fail; implemented advice remains usable; neighbouring
 private writes survive. This fixture is a runtime oracle only when executed
 against the selected installed image, not when merely compiled or inspected.
+
+## i386 ring bootstrap
+
+The shared ring control block uses the same wire offsets on i386 and x86_64.
+Its opcode-set hash is at byte 40; explicit padding, not native `uint64_t`
+alignment, preserves that contract for 32-bit clients.
+
+Anonymous lane-catalog pages use Linux `mmap2` where provided. On i386,
+`old_mmap` takes an argument-block pointer rather than six register arguments.
+Management-plane requests identify i386 with architecture value 1, including
+native 32-bit loaders and 32-bit guests hosted by the 64-bit loader.
