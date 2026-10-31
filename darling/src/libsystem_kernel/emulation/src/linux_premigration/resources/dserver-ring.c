@@ -670,9 +670,17 @@ static gr_lane_page_t* gr_catalog_grow(void) {
 			break;
 		}
 	}
+	// i386 __NR_mmap is old_mmap: it takes a pointer to an argument block,
+	// not six registers. Match gr_attach_lane's mmap2 route (offset is zero).
+#ifdef __NR_mmap2
+	long m = LINUX_SYSCALL(__NR_mmap2, 0, (long)sizeof(gr_lane_page_t),
+	                       0x1 | 0x2 /* PROT_READ|WRITE */,
+	                       0x2 | 0x20 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+#else
 	long m = LINUX_SYSCALL(__NR_mmap, 0, (long)sizeof(gr_lane_page_t),
 	                       0x1 | 0x2 /* PROT_READ|WRITE */,
 	                       0x2 | 0x20 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+#endif
 	if ((unsigned long)m > (unsigned long)-4096) {
 		__atomic_fetch_sub(&g_lane_page_count, 1u, __ATOMIC_ACQ_REL); // give the index back
 		return 0;
