@@ -28,3 +28,27 @@ returns `ENAMETOOLONG`; it never truncates the pathname or overwrites the
 stack. Ordinary paths, missing files and the existing descriptor/flag semantics
 retain their normal behavior. This also lets pathname-probing consumers reject
 oversized non-path input without preventing their subsequent content parser.
+
+## Memory advice capability contract
+
+The Linux-backed `madvise` implementation dispatches the implemented Darwin
+advice values `MADV_NORMAL`, `MADV_RANDOM`, `MADV_SEQUENTIAL`, `MADV_WILLNEED`
+and `MADV_DONTNEED` to their Linux equivalents. Other advice values, including
+unimplemented BSD-specific operations and unknown or negative values, return
+`EINVAL`; they must not report successful operations that did not occur.
+
+In particular, `MADV_ZERO` (11 in newer Darwin SDKs) is not implemented.
+Success would promise zeroed storage, which allocators can subsequently reuse
+without explicitly clearing it. Apple XNU `xnu-12377.1.9` routes it through
+`VM_BEHAVIOR_ZERO` with writable/non-executable/non-JIT and mapping/object
+preflight checks. Neither the vendored XNU nor the checked Darling upstream
+and sibling implementations supply that behavior. A no-op or unchecked
+`memset` is not a substitute.
+
+Compile and run
+`darling/src/libsystem_kernel/tests/madvise_advice_guest.c` inside the selected
+Darling image. Its oracle checks dirty private anonymous memory: zero advice
+must either actually zero the selected bytes or fail honestly without changing
+them; unknown advice must fail; implemented advice remains usable; neighbouring
+private writes survive. This fixture is a runtime oracle only when executed
+against the selected installed image, not when merely compiled or inspected.
