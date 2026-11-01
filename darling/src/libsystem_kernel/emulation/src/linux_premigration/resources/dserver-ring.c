@@ -3115,15 +3115,14 @@ int __dserver_plane_urgent_publish_wait(uint32_t op, const uint64_t* words, uint
 	if (__plane_steps_enabled()) { stream_tag(2, "[plane-enter] op=%u page=%p\n", (unsigned)op, (void*)page); }
 	if (page == NULL) { return -1; }
 	if (__atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0) { return -1; }
+	if (page->version != DSERVER_PROCESS_CONTROL_VERSION) { return -1; }
 	static uint32_t urgentSeqW = 0;
 	int chosen = -1;
 	for (unsigned u = 0; u < DSERVER_PROCESS_CONTROL_URGENT_SLOTS; ++u) {
 		uint32_t doneExpect = DSERVER_PROCESS_CONTROL_URGENT_DONE;
 		(void)__atomic_compare_exchange_n(&page->urgent_state[u], &doneExpect,
 			DSERVER_PROCESS_CONTROL_URGENT_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		uint32_t expect = DSERVER_PROCESS_CONTROL_URGENT_IDLE;
-		if (__atomic_compare_exchange_n(&page->urgent_state[u], &expect,
-		        DSERVER_PROCESS_CONTROL_URGENT_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		if (dserver_process_control_urgent_try_reserve(&page->urgent_state[u])) {
 			chosen = (int)u;
 			break;
 		}
@@ -3193,15 +3192,14 @@ int __dserver_plane_urgent_publish(uint32_t op, uint64_t p0, uint64_t p1, uint64
 	if (__atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0) {
 		return -1;   // no transport: the caller keeps its datagram path
 	}
+	if (page->version != DSERVER_PROCESS_CONTROL_VERSION) { return -1; }
 	static uint32_t urgentSeq = 0;
 	for (unsigned u = 0; u < DSERVER_PROCESS_CONTROL_URGENT_SLOTS; ++u) {
 		// reap a completed slot (its reply is informational) -- a CAS, so two publishers cannot both take it
 		uint32_t doneExpect = DSERVER_PROCESS_CONTROL_URGENT_DONE;
 		(void)__atomic_compare_exchange_n(&page->urgent_state[u], &doneExpect,
 			DSERVER_PROCESS_CONTROL_URGENT_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		uint32_t expect = DSERVER_PROCESS_CONTROL_URGENT_IDLE;
-		if (__atomic_compare_exchange_n(&page->urgent_state[u], &expect,
-		        DSERVER_PROCESS_CONTROL_URGENT_PENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		if (dserver_process_control_urgent_try_reserve(&page->urgent_state[u])) {
 			page->urgent_op[u] = op;
 			page->urgent_seq[u] = __atomic_add_fetch(&urgentSeq, 1, __ATOMIC_RELAXED);
 			/* THE PUBLISHER'S IDENTITY, PUBLISHED BEFORE THE RELEASE STORE (follow-up 4, 2026-10-15).
