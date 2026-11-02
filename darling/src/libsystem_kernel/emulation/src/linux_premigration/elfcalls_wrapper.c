@@ -151,6 +151,15 @@ void* __dserver_process_control_page(void) {
 	return elfcalls()->dserver_process_control_page();
 };
 
+// The PURE view: no page creation, mapping or allocation, so a raw signal handler may call it. NULL means
+// "not published yet for this incarnation" and the caller keeps its existing pre-publication route.
+void* __dserver_process_control_page_existing(void) {
+	if (elfcalls()->dserver_process_control_page_existing == NULL) {
+		return NULL;
+	}
+	return elfcalls()->dserver_process_control_page_existing();
+};
+
 // perf#30 OPERATION LEDGER: the loader's immutable ledger limit (see the header). An older loader has no
 // such elfcall, and the ledger then stays OFF: a NULL slot must never be called, and it must not be
 // guessed around either.

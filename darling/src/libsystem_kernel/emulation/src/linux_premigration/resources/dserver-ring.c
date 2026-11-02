@@ -3093,145 +3093,247 @@ int __dserver_ring_mldr_path(uint64_t buffer, uint64_t buffer_size, uint64_t* ou
 // 67/70/71 -- releasing before the snapshot lets the next publisher overwrite them).
 // Returns the server's status for a COMPLETED request, or -1 meaning "not published / not completed" so the
 // caller may fall back without duplicating an operation the server may already have committed.
-// perf#30 (directive sections 19-21): the URGENT, SIGNAL-SAFE publisher. interrupt_enter/interrupt_exit run in
-// signal context: they may not park, may not wait on a futex, and may not touch lazily-initialised state -- and
-// they may not use the thread's own lane either, because the handler can interrupt the thread that holds it.
-// So: a bounded pool of slots in the shared page, claimed with a CAS, published with a release store, and
-// woken with a raw doorbell write. The caller returns immediately; the reply is informational (the effect it
-// needs is the server's flush of a saved reply onto the thread's lane, serviced when the handler returns).
-// Reaping a DONE slot back to IDLE is done by the next publisher with a CAS, so no waiter is needed.
-// perf#30 (doc section 87): the publish-and-POLL variant, for a signal-context call that needs a completion
-// (sigprocess). Polling shared memory is signal-safe -- atomics, no park, no allocation, no lazy state -- and the
-// urgent pool is independent of both the lane and the management slot, so a handler that interrupts a thread
-// holding either one still makes progress. Bounded: the caller gives up and falls back rather than spinning
-// forever.
-int __dserver_plane_urgent_publish_wait(uint32_t op, const uint64_t* words, uint32_t wordCount, int32_t* outStatus, uint64_t* outExtra) {
-	struct dserver_process_control* page =
-		(struct dserver_process_control*)__dserver_process_control_page();
-	/* ENTRY TRACE (dar-4cp9). MEASURED contradiction this exists to settle: a boot failure printed
-	 * [console-path] plane-status=-1 with this function's refusal macro printing nothing at all, which cannot
-	 * both be true if the -1 came from one of the five instrumented exits. A numbered mark at entry and at each
-	 * exit tells which one ran, and whether the function was entered at all. */
-	if (__plane_steps_enabled()) { stream_tag(2, "[plane-enter] op=%u page=%p\n", (unsigned)op, (void*)page); }
-	if (page == NULL) { return -1; }
-	if (__atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0) { return -1; }
-	if (page->version != DSERVER_PROCESS_CONTROL_VERSION) { return -1; }
-	static uint32_t urgentSeqW = 0;
-	int chosen = -1;
-	for (unsigned u = 0; u < DSERVER_PROCESS_CONTROL_URGENT_SLOTS; ++u) {
-		uint32_t doneExpect = DSERVER_PROCESS_CONTROL_URGENT_DONE;
-		(void)__atomic_compare_exchange_n(&page->urgent_state[u], &doneExpect,
+// perf#30 (directive sections 19-21): the URGENT, SIGNAL-SAFE pool. interrupt_enter/interrupt_exit and
+// sigprocess all run in signal context: they may not park, may not wait on a futex, may not allocate and may not
+// touch lazily-initialised state -- and they may not use the thread's own lane either, because the handler can
+// interrupt the thread that holds it. So: a fixed pool of four slots in the shared page, claimed with a CAS,
+// published into a packed acceptance queue, and woken with a raw doorbell write.
+//
+// The two contracts differ in WHO ends the request's life. A fire-and-forget request (interrupt_enter) returns as
+// soon as it is queued; the reply is informational and the server's terminal state is ASYNC_DONE, which the next
+// publisher may reclaim. A synchronous request (sigprocess and interrupt_exit) is admitted by its publisher, which
+// then WAITS for the actual terminal state DONE -- not a bounded guess -- snapshots the signed status and the
+// returned signal, and only then releases the slot to IDLE itself. No other party reclaims DONE, so an admitted
+// request is never abandoned and never rerun on another transport.
+//
+// WHY interrupt_exit IS SYNCHRONOUS (MEASURED, runtime-99 five-deep nested-signal oracle): an EXIT's effect is
+// LIFO and the server already serializes EXITs per thread (a dispatched-but-unretired EXIT makes the next one
+// wait), so a fire-and-forget EXIT that is merely queued orders nothing. Five nested handler frames unwind in a
+// tight burst, and fire-and-forget publishing sent five EXITs into the four slot pool: four were admitted, the
+// fifth found every slot still non-IDLE and declined. Reproduced snapshot: urgent_state={ASYNC_DONE x4},
+// urgent_op={EXIT x4}, reply_status={0 x4}, version/transport_ready/owner_pid all valid -- so the decline was
+// pool pressure from the burst, never a server error or a foreign page. Holding each EXIT until its ACTUAL
+// terminal state keeps at most ONE EXIT per thread in flight, so every EXIT reuses the ASYNC_DONE enter slot it
+// retires and four physical slots remain sufficient for the five-nested-context contract. No capacity, retry or
+// timeout is added; the wait is the same signal-safe poll the synchronous SIGPROCESS already uses.
+// perf#30 (directive sections 19-21): the URGENT pool's SLOT protocol. A publisher claims a slot with a CAS
+// from IDLE to WRITING, or reclaims ASYNC_DONE -- the ONLY terminal state a competitor may take; DONE belongs
+// to the waiter that published the request. Every urgent entry point uses the PURE page accessor: a raw handler
+// may not create, map, allocate, lock or print, and the page it uses must already belong to this incarnation.
+// The page is resolved ONCE per synchronous request, at reserve, and is carried in the request handle; no later
+// phase re-resolves it, so commit/wait/release cannot end up on a different mapping or a different incarnation.
+static int __dserver_plane_urgent_take_slot(struct dserver_process_control* page, uint32_t* outSlot) {
+	uint32_t u;
+	for (u = 0; u < DSERVER_PROCESS_CONTROL_URGENT_SLOTS; ++u) {
+		uint32_t asyncDone = DSERVER_PROCESS_CONTROL_URGENT_ASYNC_DONE;
+		(void)__atomic_compare_exchange_n(&page->urgent_state[u], &asyncDone,
 			DSERVER_PROCESS_CONTROL_URGENT_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 		if (dserver_process_control_urgent_try_reserve(&page->urgent_state[u])) {
-			chosen = (int)u;
-			break;
+			*outSlot = u;
+			return 0;
 		}
 	}
-	if (chosen < 0) { return -1; }
-	unsigned u = (unsigned)chosen;
-	uint32_t mine = __atomic_add_fetch(&urgentSeqW, 1, __ATOMIC_RELAXED);
-	page->urgent_op[u] = op;
-	page->urgent_seq[u] = mine;
-	// The same identity, published the same way: raw syscall, before the release store, because this runs in a
-	// signal context where nothing lazily-initialised may be touched.
-	page->urgent_tid[u] = (int32_t)LINUX_SYSCALL(__NR_gettid);
-	for (uint32_t w = 0; w < wordCount && w < 8u; ++w) {
-		page->urgent_payload[u][w] = words[w];
+	return -1;   // every slot is constructing, queued, in its executor, or awaiting its waiter
+}
+
+// The publisher's SINGLE rollback, used only when the shared queue helper reports that nothing was enqueued.
+// The helper leaves the reservation owned (WRITING if it failed before publication, PENDING if corruption was
+// only visible after the release store), so exactly one owner performs exactly one transition, and only from a
+// state this publisher can own. A plain IDLE store would race a publisher that had already re-reserved the slot.
+static void __dserver_plane_urgent_abandon(struct dserver_process_control* page, uint32_t slot) {
+	uint32_t state = __atomic_load_n(&page->urgent_state[slot], __ATOMIC_ACQUIRE);
+	if (state != DSERVER_PROCESS_CONTROL_URGENT_WRITING &&
+	    state != DSERVER_PROCESS_CONTROL_URGENT_PENDING) {
+		return;
 	}
-	__atomic_store_n(&page->urgent_state[u], DSERVER_PROCESS_CONTROL_URGENT_PENDING, __ATOMIC_RELEASE);
-	if (__plane_steps_enabled()) { stream_tag(2, "[plane-claim-mark] C pre-doorbell op=%u\n", (unsigned)op); }
-	int db = __dserver_ring_doorbell(-1);
-	if (__plane_steps_enabled()) { stream_tag(2, "[plane-claim-mark] D post-doorbell op=%u db=%d\n", (unsigned)op, db); }
+	(void)__atomic_compare_exchange_n(&page->urgent_state[slot], &state,
+		DSERVER_PROCESS_CONTROL_URGENT_IDLE, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+// Reserve BEFORE the interrupted context is converted: the slot's own aligned frame bytes are the ONLY copy of
+// the signal frame on this path. The handle captures this incarnation's page mapping, the slot, and the frame.
+int __dserver_plane_urgent_reserve(struct dserver_urgent_request* request) {
+	struct dserver_process_control* page =
+		(struct dserver_process_control*)__dserver_process_control_page_existing();
+	uint32_t slot;
+	if (request == NULL || page == NULL) { return DSERVER_URGENT_NOT_PUBLISHED; }
+	if (__atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0) { return DSERVER_URGENT_NOT_PUBLISHED; }
+	if (page->version != DSERVER_PROCESS_CONTROL_VERSION) { return DSERVER_URGENT_NOT_PUBLISHED; }
+	if (__dserver_plane_urgent_take_slot(page, &slot) != 0) { return DSERVER_URGENT_NOT_PUBLISHED; }
+	request->page = page;
+	request->slot = slot;
+	request->seq = 0;
+	request->frame = &page->urgent_signal_state[slot];
+	return DSERVER_URGENT_TRANSPORT_OK;
+}
+
+// Fill the immutable fields, let the shared helper release PENDING and append the slot to the acceptance queue,
+// then ring the process doorbell. Nothing may be written to the slot after this returns.
+int __dserver_plane_urgent_commit(struct dserver_urgent_request* request, uint32_t op,
+		const uint64_t* words, uint32_t wordCount) {
+	struct dserver_process_control* page;
+	uint32_t slot;
+	uint32_t w;
+	int db;
+	if (request == NULL || (page = request->page) == NULL) { return DSERVER_URGENT_NOT_PUBLISHED; }
+	slot = request->slot;
+	if (slot >= DSERVER_PROCESS_CONTROL_URGENT_SLOTS) { return DSERVER_URGENT_NOT_PUBLISHED; }
+	if (__atomic_load_n(&page->urgent_state[slot], __ATOMIC_ACQUIRE) != DSERVER_PROCESS_CONTROL_URGENT_WRITING) {
+		return DSERVER_URGENT_NOT_PUBLISHED;   // not this publisher's slot: never service a foreign request
+	}
+	page->urgent_op[slot] = op;
+	// Per-slot generation/identity ONLY (a reply must carry the identity of the request it answers); it never
+	// orders requests -- the queue does. Exclusive ownership through the terminal state is what makes its finite
+	// wrap harmless: a stale executor cannot outlive IDLE, so no second live owner can be minted by a repeat.
+	request->seq = page->urgent_seq[slot] + 1u;
+	page->urgent_seq[slot] = request->seq;
+	page->urgent_flags[slot] = DSERVER_PROCESS_CONTROL_URGENT_FLAG_SYNC;
+	// Raw syscall: this runs in a signal context where nothing lazily-initialised may be touched. MEASURED why
+	// the identity matters: a slot published without it resolved to tid 0 (ESRCH) or to a FOREIGN thread.
+	page->urgent_tid[slot] = (int32_t)LINUX_SYSCALL(__NR_gettid);
+	for (w = 0; w < wordCount && w < 8u; ++w) {
+		page->urgent_payload[slot][w] = words[w];
+	}
+	for (; w < 8u; ++w) {
+		page->urgent_payload[slot][w] = 0;   // immutable fields fully defined, never borrowed remnants
+	}
+	if (dserver_process_control_urgent_push(page, slot) != 0) {
+		// Nothing was enqueued, so this operation was NOT admitted. The helper left the reservation owned;
+		// this is the one and only rollback.
+		__dserver_plane_urgent_abandon(page, slot);
+		return DSERVER_URGENT_NOT_PUBLISHED;
+	}
+	db = __dserver_ring_doorbell(-1);
 	if (db >= 0) {
 		uint64_t one = 1;
 		(void)LINUX_SYSCALL3(__NR_write, db, &one, sizeof(one));
 	}
-	// BOUNDED poll of our own slot: no futex, no park -- signal-safe.
-	for (long spins = 0; spins < 20000000L; ++spins) {
-		if (__atomic_load_n(&page->urgent_state[u], __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_URGENT_DONE
-		    && page->urgent_seq[u] == mine) {
-			int32_t st = page->urgent_reply_status[u];
-			uint64_t extra = page->urgent_payload[u][6];
-			__atomic_store_n(&page->urgent_state[u], DSERVER_PROCESS_CONTROL_URGENT_IDLE, __ATOMIC_RELEASE);
-			if (outStatus) { *outStatus = st; }
-			if (outExtra) { *outExtra = extra; }
-			return (int)st;
+	return DSERVER_URGENT_TRANSPORT_OK;
+}
+
+// Wait for the ACTUAL terminal state of the ADMITTED request (commit already returned TRANSPORT_OK for this
+// handle, so the operation may have run, and this function has no NOT_PUBLISHED answer to lose it to). There is
+// no spin bound and no abandonment; the unsigned counter's wrap is defined and only paces sched_yield. Polling
+// shared memory is signal-safe -- atomics, no park, no allocation -- and the outer workload, not this wait,
+// bounds the operation. The waiter still owns the slot and the frame here; it converts the returned state and
+// then calls release.
+void __dserver_plane_urgent_wait(struct dserver_urgent_request* request, int32_t* outStatus, uint64_t* outReply6) {
+	struct dserver_process_control* page = request->page;
+	uint32_t slot = request->slot;
+	uint32_t mine = request->seq;
+	unsigned spins;
+	for (spins = 0;; ++spins) {
+		if (__atomic_load_n(&page->urgent_state[slot], __ATOMIC_ACQUIRE) == DSERVER_PROCESS_CONTROL_URGENT_DONE
+		    && page->urgent_reply_seq[slot] == mine) {
+			int32_t status = page->urgent_reply_status[slot];
+			uint64_t reply6 = page->urgent_payload[slot][6];
+			if (outStatus) { *outStatus = status; }
+			if (outReply6) { *outReply6 = reply6; }
+			return;
 		}
-		if ((spins & 0x3ff) == 0) {
+		if ((spins & 0x3ffu) == 0) {
 			(void)LINUX_SYSCALL(__NR_sched_yield);
 		}
 	}
-	// perf#30: name WHY the bounded poll gave up, bounded and gated (this runs in a signal handler, so the
-	// print must be one line and only once).
-	{
-		static int reported = 0;
-		if (!reported) {
-			reported = 1;
-			stream_tag(2, "[urgent-wait-TIMEOUT] op=%u slot=%u mine=%u state=%u seq=%u\n",
-				(unsigned)op, (unsigned)u, (unsigned)mine,
-				(unsigned)__atomic_load_n(&page->urgent_state[u], __ATOMIC_ACQUIRE),
-				(unsigned)page->urgent_seq[u]);
-		}
-	}
-	// perf#30 (directive section 3, doc section 206): PUBLISHED-BUT-NOT-COMPLETED is its OWN answer. MEASURED: the
-	// hard oracle's last denial came from this exact path -- the bounded poll gave up, returned -1, and the caller
-	// read -1 as "nothing was published" and took the datagram, creating the per-thread socket this work removes.
-	// The request HAD been published (the slot is PENDING and the doorbell was rung), so retrying it on another
-	// transport would run the operation twice. The slot is released here because this caller abandons the wait; a
-	// late completion carries our sequence and is ignored by the seq check, exactly as a late reply is elsewhere.
-	__atomic_store_n(&page->urgent_state[u], DSERVER_PROCESS_CONTROL_URGENT_IDLE, __ATOMIC_RELEASE);
-	return -2;   // published, completion not observed: NEVER a datagram retry
+}
+
+// The waiter ALONE releases its DONE back to IDLE, after it has snapshotted the status and converted the returned
+// signal frame. No other entity reclaims DONE; a competitor may only reclaim ASYNC_DONE.
+void __dserver_plane_urgent_release(struct dserver_urgent_request* request) {
+	struct dserver_process_control* page;
+	uint32_t slot;
+	uint32_t done;
+	if (request == NULL || (page = request->page) == NULL) { return; }
+	slot = request->slot;
+	if (slot >= DSERVER_PROCESS_CONTROL_URGENT_SLOTS) { return; }
+	done = DSERVER_PROCESS_CONTROL_URGENT_DONE;
+	(void)__atomic_compare_exchange_n(&page->urgent_state[slot], &done,
+		DSERVER_PROCESS_CONTROL_URGENT_IDLE, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
 int __dserver_plane_urgent_publish(uint32_t op, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3) {
 	struct dserver_process_control* page =
-		(struct dserver_process_control*)__dserver_process_control_page();
+		(struct dserver_process_control*)__dserver_process_control_page_existing();
+	uint32_t slot;
 	if (page == NULL) {
-		return -1;
+		return DSERVER_URGENT_NOT_PUBLISHED;
 	}
 	if (__atomic_load_n(&page->transport_ready, __ATOMIC_ACQUIRE) == 0) {
-		return -1;   // no transport: the caller keeps its datagram path
+		return DSERVER_URGENT_NOT_PUBLISHED;   // no transport: the caller keeps its datagram path
 	}
-	if (page->version != DSERVER_PROCESS_CONTROL_VERSION) { return -1; }
-	static uint32_t urgentSeq = 0;
-	for (unsigned u = 0; u < DSERVER_PROCESS_CONTROL_URGENT_SLOTS; ++u) {
-		// reap a completed slot (its reply is informational) -- a CAS, so two publishers cannot both take it
-		uint32_t doneExpect = DSERVER_PROCESS_CONTROL_URGENT_DONE;
-		(void)__atomic_compare_exchange_n(&page->urgent_state[u], &doneExpect,
-			DSERVER_PROCESS_CONTROL_URGENT_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		if (dserver_process_control_urgent_try_reserve(&page->urgent_state[u])) {
-			page->urgent_op[u] = op;
-			page->urgent_seq[u] = __atomic_add_fetch(&urgentSeq, 1, __ATOMIC_RELAXED);
-			/* THE PUBLISHER'S IDENTITY, PUBLISHED BEFORE THE RELEASE STORE (follow-up 4, 2026-10-15).
-			 * MEASURED: this publisher did not write it at all, and the server's urgent consumer builds the
-			 * call header from `urgent_tid[u]` -- so every interrupt_enter/interrupt_exit published from signal
-			 * context carried tid 0 on a slot never used by the poll variant, and a STALE tid on a slot that
-			 * was. tid 0 is unresolvable: `Thread::Thread` scans /proc/<pid>/task for that nsid, finds no task
-			 * with it and throws ESRCH, so the server answered 10385 interrupt_enter and 9092 interrupt_exit
-			 * calls in one 300 s arm with -ESRCH ([srv-nothread num=14 hpid=1693517 htid=0 ...] and
-			 * [thr-noid pid=1693517 ask_nstid=0] in the harness log), never pushed the interrupt context, and
-			 * the exits landed as "interrupt exit with no matching enter; nothing to restore" (1168 of them in
-			 * the same log). A stale tid is worse than 0: it resolves, so the context is recorded against a
-			 * FOREIGN thread. `__dserver_plane_urgent_publish_wait` publishes this identity with a raw syscall
-			 * before its own release store and is the only reason its calls ever resolved; this publisher must
-			 * do exactly the same, in the same order -- and the same raw syscall, because this runs in a signal
-			 * context where nothing lazily-initialised may be touched. */
-			page->urgent_tid[u] = (int32_t)LINUX_SYSCALL(__NR_gettid);
-			page->urgent_payload[u][0] = p0;
-			page->urgent_payload[u][1] = p1;
-			page->urgent_payload[u][2] = p2;
-			page->urgent_payload[u][3] = p3;
-			__atomic_store_n(&page->urgent_state[u], DSERVER_PROCESS_CONTROL_URGENT_PENDING, __ATOMIC_RELEASE);
-			// raw doorbell write: the process doorbell, never a courier byte (directive section 8)
-			int db = __dserver_ring_doorbell(-1);
-			if (db >= 0) {
-				uint64_t one = 1;
-				(void)LINUX_SYSCALL3(__NR_write, db, &one, sizeof(one));
-			}
-			return 0;
+	if (page->version != DSERVER_PROCESS_CONTROL_VERSION) { return DSERVER_URGENT_NOT_PUBLISHED; }
+	if (__dserver_plane_urgent_take_slot(page, &slot) != 0) {
+		return DSERVER_URGENT_NOT_PUBLISHED;   // pool full: the caller falls back
+	}
+	page->urgent_op[slot] = op;
+	page->urgent_seq[slot] = page->urgent_seq[slot] + 1u;   // per-slot identity only, never an ordering
+	// Fire-and-forget (the only caller is interrupt_enter): the server's terminal state for this request is
+	// ASYNC_DONE, which is also the ONLY terminal state a competing publisher may reclaim.
+	page->urgent_flags[slot] = 0;
+	/* THE PUBLISHER'S IDENTITY, PUBLISHED BEFORE THE RELEASE STORE (follow-up 4, 2026-10-15).
+	 * MEASURED: this publisher did not write it at all, and the server's urgent consumer builds the call
+	 * header from `urgent_tid[u]` -- so every interrupt_enter/interrupt_exit published from signal context
+	 * carried tid 0 on a slot never used by a synchronous publisher, and a STALE tid on a slot that was. tid 0
+	 * is unresolvable: `Thread::Thread` scans /proc/<pid>/task for that nsid, finds no task with it and throws
+	 * ESRCH, so the server answered thousands of interrupt_enter/interrupt_exit calls with -ESRCH and never
+	 * pushed the interrupt context. A stale tid is worse than 0: it resolves, so the context is recorded
+	 * against a FOREIGN thread. The raw syscall (not the cached hook) is required because this runs in signal
+	 * context where nothing lazily-initialised may be touched. */
+	page->urgent_tid[slot] = (int32_t)LINUX_SYSCALL(__NR_gettid);
+	page->urgent_payload[slot][0] = p0;
+	page->urgent_payload[slot][1] = p1;
+	page->urgent_payload[slot][2] = p2;
+	page->urgent_payload[slot][3] = p3;
+	page->urgent_payload[slot][4] = 0;
+	page->urgent_payload[slot][5] = 0;
+	page->urgent_payload[slot][6] = 0;
+	page->urgent_payload[slot][7] = 0;
+	if (dserver_process_control_urgent_push(page, slot) != 0) {
+		// Nothing was enqueued, so nothing was published. The helper left the reservation owned and this is
+		// the one and only rollback; the caller may then fall back.
+		__dserver_plane_urgent_abandon(page, slot);
+		return DSERVER_URGENT_NOT_PUBLISHED;
+	}
+	// raw doorbell write: the process doorbell, never a courier byte (directive section 8)
+	{
+		int db = __dserver_ring_doorbell(-1);
+		if (db >= 0) {
+			uint64_t one = 1;
+			(void)LINUX_SYSCALL3(__NR_write, db, &one, sizeof(one));
 		}
 	}
-	return -1;   // pool full: the caller falls back
+	return DSERVER_URGENT_TRANSPORT_OK;
+}
+
+// Publish ONE interrupt_exit and hold the request until its ACTUAL terminal state, then release it. EXIT is the
+// one urgent op whose ordering the guest itself must observe: the server pops the innermost interrupt context
+// and restores its saved state, and a later EXIT is admitted only after the preceding one has retired. The
+// five-deep nested-signal contract therefore cannot be met by a burst of fire-and-forget EXITs -- they filled
+// the four slots faster than the serialized server could retire them, and the fifth declined into the retired
+// datagram fallback. Waiting here is signal-safe (the same poll as __dserver_plane_urgent_wait), adds no
+// capacity, retry or timeout, and keeps at most one EXIT per thread in flight so each EXIT reuses the
+// ASYNC_DONE enter slot it retires.
+//
+// Returns DSERVER_URGENT_TRANSPORT_OK once the request was ADMITTED and reached its terminal state, with the
+// server's signed operation status in *outStatus; the operation is never re-offered in that case. Returns
+// DSERVER_URGENT_NOT_PUBLISHED only when reserve/commit admitted nothing (commit already rolled the
+// reservation back exactly once), so the caller may take its pre-publication route exactly once. The two
+// answers are never conflated: a negative *outStatus is a real server status, not a transport decline.
+int __dserver_plane_urgent_interrupt_exit(uint32_t arch, int32_t* outStatus) {
+	struct dserver_urgent_request request = { 0 };
+	uint64_t words[4] = { 0, 0, 0, (uint64_t)arch };
+	int32_t status = 0;
+	if (__dserver_plane_urgent_reserve(&request) != DSERVER_URGENT_TRANSPORT_OK) {
+		return DSERVER_URGENT_NOT_PUBLISHED;
+	}
+	if (__dserver_plane_urgent_commit(&request, DSERVER_PROCESS_CONTROL_OP_INTERRUPT_EXIT, words, 4) !=
+	    DSERVER_URGENT_TRANSPORT_OK) {
+		return DSERVER_URGENT_NOT_PUBLISHED;
+	}
+	__dserver_plane_urgent_wait(&request, &status, NULL);
+	__dserver_plane_urgent_release(&request);
+	if (outStatus != NULL) { *outStatus = status; }
+	return DSERVER_URGENT_TRANSPORT_OK;
 }
 
 // The TID-mutate hatch's value is copied into this buffer (the accessor's own buffer is not stable across

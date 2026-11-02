@@ -23,17 +23,21 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
-// perf#30 (directive sections 19-21): the interrupt calls ride the URGENT pool -- signal-safe, non-blocking.
-// Only when there is no transport or no free slot does the datagram path run.
+// perf#30 (directive sections 19-21): the interrupt calls ride the URGENT pool. ENTER is fire-and-forget
+// (the interrupt context outlives its transport reservation); EXIT is SYNCHRONOUS because the server pops the
+// innermost context and serializes EXITs per thread, so a burst of queued exits must not outrun the four-slot
+// pool. Only when no request was admitted does the datagram path run.
 static inline int __dserver_urgent_enter(void) {
-	if (__dserver_plane_urgent_publish(DSERVER_PROCESS_CONTROL_OP_INTERRUPT_ENTER, 0, 0, 0, DSERVER_URGENT_ARCH) == 0) {
+	if (__dserver_plane_urgent_publish(DSERVER_PROCESS_CONTROL_OP_INTERRUPT_ENTER, 0, 0, 0, DSERVER_URGENT_ARCH) == DSERVER_URGENT_TRANSPORT_OK) {
 		return 0;
 	}
 	return dserver_rpc_interrupt_enter();
 }
 static inline int __dserver_urgent_exit(void) {
-	if (__dserver_plane_urgent_publish(DSERVER_PROCESS_CONTROL_OP_INTERRUPT_EXIT, 0, 0, 0, DSERVER_URGENT_ARCH) == 0) {
-		return 0;
+	int32_t status = 0;
+	if (__dserver_plane_urgent_interrupt_exit(DSERVER_URGENT_ARCH, &status) == DSERVER_URGENT_TRANSPORT_OK) {
+		// ADMITTED and terminal: `status` is the server's real answer (never a transport decline).
+		return (int)status;
 	}
 	return dserver_rpc_interrupt_exit();
 }

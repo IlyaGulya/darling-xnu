@@ -30,17 +30,42 @@
 #include <darling/emulation/linux_premigration/resources/dserver-ring.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
-// perf#30 (directive sections 19-21): the interrupt calls ride the URGENT pool -- signal-safe, non-blocking.
-// Only when there is no transport or no free slot does the datagram path run.
+
+// perf#30 URGENT SIGNAL FRAME LAYOUT: the slot-owned frame is sized from the AUTHORITATIVE x86 state types of
+// THIS guest build, never from a restated ABI constant. Each build proves its own native types fit the shared
+// page bytes (the page is one layout for both flavours, so the 32-bit build asserts its smaller thread state
+// fits too), and the direct conversion in sigexc_handler depends on exactly those types.
+#if defined(__x86_64__)
+_Static_assert(sizeof(x86_thread_state64_t) == 168, "x86_thread_state64_t is not 168 bytes");
+_Static_assert(sizeof(x86_float_state64_t) == 524, "x86_float_state64_t is not 524 bytes");
+_Static_assert(sizeof(x86_thread_state64_t) <= sizeof(((struct dserver_urgent_signal_state*)0)->thread_state),
+	"the urgent signal frame cannot hold an x86_thread_state64_t");
+_Static_assert(sizeof(x86_float_state64_t) <= sizeof(((struct dserver_urgent_signal_state*)0)->float_state),
+	"the urgent signal frame cannot hold an x86_float_state64_t");
+#elif defined(__i386__)
+_Static_assert(sizeof(x86_thread_state32_t) == 64, "x86_thread_state32_t is not 64 bytes");
+_Static_assert(sizeof(x86_float_state32_t) == 524, "x86_float_state32_t is not 524 bytes");
+_Static_assert(sizeof(x86_thread_state32_t) <= sizeof(((struct dserver_urgent_signal_state*)0)->thread_state),
+	"the urgent signal frame cannot hold an x86_thread_state32_t");
+_Static_assert(sizeof(x86_float_state32_t) <= sizeof(((struct dserver_urgent_signal_state*)0)->float_state),
+	"the urgent signal frame cannot hold an x86_float_state32_t");
+#endif
+// perf#30 (directive sections 19-21): the interrupt calls ride the URGENT pool. ENTER is fire-and-forget
+// (the interrupt context outlives its transport reservation); EXIT is SYNCHRONOUS because the server pops the
+// innermost context and serializes EXITs per thread, and the five-deep nested unwind publishes five exits in a
+// tight burst -- fire-and-forget filled all four slots before the serialized server retired them and the fifth
+// declined into the retired datagram fallback. Only when no request was admitted does the datagram path run.
 static inline int __dserver_urgent_enter(void) {
-	if (__dserver_plane_urgent_publish(DSERVER_PROCESS_CONTROL_OP_INTERRUPT_ENTER, 0, 0, 0, DSERVER_URGENT_ARCH) == 0) {
+	if (__dserver_plane_urgent_publish(DSERVER_PROCESS_CONTROL_OP_INTERRUPT_ENTER, 0, 0, 0, DSERVER_URGENT_ARCH) == DSERVER_URGENT_TRANSPORT_OK) {
 		return 0;
 	}
 	return dserver_rpc_interrupt_enter();
 }
 static inline int __dserver_urgent_exit(void) {
-	if (__dserver_plane_urgent_publish(DSERVER_PROCESS_CONTROL_OP_INTERRUPT_EXIT, 0, 0, 0, DSERVER_URGENT_ARCH) == 0) {
-		return 0;
+	int32_t status = 0;
+	if (__dserver_plane_urgent_interrupt_exit(DSERVER_URGENT_ARCH, &status) == DSERVER_URGENT_TRANSPORT_OK) {
+		// ADMITTED and terminal: `status` is the server's real answer (never a transport decline).
+		return (int)status;
 	}
 	return dserver_rpc_interrupt_exit();
 }
@@ -710,61 +735,72 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 
 	thread_t thread = mach_thread_self();
 
-#if defined(__x86_64__)
-	x86_thread_state64_t tstate;
-	x86_float_state64_t fstate;
-#elif defined(__i386__)
-	x86_thread_state32_t tstate;
-	x86_float_state32_t fstate;
-#endif
-
-	state_to_kernel(ctxt, &tstate, &fstate);
 	// perf#30 (directive section 20 / doc sections 87-88): sigprocess runs in a RAW signal handler (this
-	// function is on sigexc_altstack) and needs a COMPLETION, so it publishes to the urgent pool and polls its
-	// own slot -- bounded, signal-safe, and independent of both the lane and the management slot, so a handler
-	// that interrupts a thread holding either still makes progress. The server writes the two structure
-	// pointers during processCall, so only completion and the new signal number travel back.
-	int ret;
+	// function is on sigexc_altstack) and needs a COMPLETION. The request is RESERVED before the interrupted
+	// context is converted, so the conversion below writes DIRECTLY into the slot's own aligned frame bytes --
+	// the server's execution therefore never points at a handler stack that has already returned, and a later
+	// use of the same slot cannot borrow the same dead bytes. The handle then carries that page mapping, the
+	// slot and the identity through commit, wait and release, so no phase can re-resolve a different mapping:
+	// the page belongs to this process incarnation (the pure accessor refuses a page whose owner is another
+	// process, so a fork child never publishes into its parent's page) and the loader keeps it mapped for the
+	// life of the process. The completion is awaited to its ACTUAL terminal state (no bounded guess, no
+	// abandonment), the returned frame is converted back, and only after that does this waiter release the
+	// slot. The stack copy and the datagram survive ONLY for the pre-publication case, where nothing was
+	// admitted.
+	int ret = -1;
+	int completed = 0;
 	{
-		uint64_t words[8];
-		words[0] = (uint64_t)(uint32_t)bsd_signum | ((uint64_t)(uint32_t)linux_signum << 32);
-		words[1] = (uint64_t)(uint32_t)info->si_pid | ((uint64_t)(uint32_t)info->si_code << 32);
-		words[2] = (uint64_t)(uintptr_t)info->si_addr;
-		words[3] = (uint64_t)(uintptr_t)&tstate;
-		words[4] = (uint64_t)(uintptr_t)&fstate;
-		words[5] = (uint64_t)DSERVER_URGENT_ARCH;
-		words[6] = 0;
-		words[7] = 0;
-		int32_t urgentStatus = -1;
-		uint64_t urgentExtra = 0;
-		ret = __dserver_plane_urgent_publish_wait(DSERVER_PROCESS_CONTROL_OP_SIGPROCESS, words, 8,
-			&urgentStatus, &urgentExtra);
-		if (ret == -2) {
-			// perf#30 (directive section 3, doc section 206): the publication WAS made and its completion was not
-			// observed inside the signal-safe window. The standing rule applies -- no retry after publication -- so
-			// the datagram is NOT taken (a retry would run the operation twice) and no per-thread socket is created
-			// for it. The one thing lost is a server-side change to the signal number, which is a degradation this
-			// path accepts; a socket is not.
-			static int reportedPublishedNotCompleted = 0;
-			if (!reportedPublishedNotCompleted) {
-				reportedPublishedNotCompleted = 1;
-				stream_tag(2, "[sigprocess-urgent-uncompleted] no-datagram-retry\n");
+		struct dserver_urgent_request urgent = { 0 };
+		int32_t urgentStatus = 0;
+		uint64_t urgentSignal = 0;
+		if (__dserver_plane_urgent_reserve(&urgent) == DSERVER_URGENT_TRANSPORT_OK) {
+			uint64_t words[4];
+			state_to_kernel(ctxt, urgent.frame->thread_state, urgent.frame->float_state);
+			words[0] = (uint64_t)(uint32_t)bsd_signum | ((uint64_t)(uint32_t)linux_signum << 32);
+			words[1] = (uint64_t)(uint32_t)info->si_pid | ((uint64_t)(uint32_t)info->si_code << 32);
+			words[2] = (uint64_t)(uintptr_t)info->si_addr;
+			words[3] = (uint64_t)DSERVER_URGENT_ARCH;
+			if (__dserver_plane_urgent_commit(&urgent, DSERVER_PROCESS_CONTROL_OP_SIGPROCESS, words, 4) ==
+			    DSERVER_URGENT_TRANSPORT_OK) {
+				// ADMITTED. The wait has no failure answer by contract: it returns only once this request
+				// reached its ACTUAL terminal state, and the handle's captured page and frame stay owned
+				// until after the conversion below. Nothing here can fabricate a completion.
+				__dserver_plane_urgent_wait(&urgent, &urgentStatus, &urgentSignal);
+				// The frame is converted back BEFORE the release: the waiter owns the bytes until then.
+				state_from_kernel(ctxt, urgent.frame->thread_state, urgent.frame->float_state);
+				__dserver_plane_urgent_release(&urgent);
+				completed = 1;
+				ret = (int)urgentStatus;
+				// The returned signal applies in FULL: 0 is a valid answer (drop the signal), not "unset".
+				bsd_signum = (int)(uint32_t)urgentSignal;
 			}
-			ret = 0;
-		} else if (ret != -1) {
-			int newSignum = (int)(uint32_t)urgentExtra;
-			if (newSignum > 0) {
-				bsd_signum = newSignum;
-			}
-		} else {
-			ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
+			// NOT_PUBLISHED: commit rolled this reservation back exactly once and nothing was admitted, so
+			// the pre-publication route below still runs the operation exactly once.
 		}
 	}
-	if (ret < 0) {
+	if (!completed) {
+		// PRE-PUBLICATION: no request exists on any transport yet, so this is not a retry of an admitted
+		// operation. This is the only path that needs a stack copy of the signal frame.
+#if defined(__x86_64__)
+		x86_thread_state64_t tstate;
+		x86_float_state64_t fstate;
+#elif defined(__i386__)
+		x86_thread_state32_t tstate;
+		x86_float_state32_t fstate;
+#endif
+		state_to_kernel(ctxt, &tstate, &fstate);
+		ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
+		if (ret < 0) {
+			__simple_printf("sigprocess failed internally while processing Linux signal %d: %d", linux_signum, ret);
+			__simple_abort();
+		}
+		state_from_kernel(ctxt, &tstate, &fstate);
+	} else if (ret < 0) {
+		// A COMPLETED request may legitimately carry a negative operation status; that is not
+		// NOT_PUBLISHED, and it keeps the original failure semantics of this handler.
 		__simple_printf("sigprocess failed internally while processing Linux signal %d: %d", linux_signum, ret);
 		__simple_abort();
 	}
-	state_from_kernel(ctxt, &tstate, &fstate);
 
 	if (!bsd_signum)
 	{

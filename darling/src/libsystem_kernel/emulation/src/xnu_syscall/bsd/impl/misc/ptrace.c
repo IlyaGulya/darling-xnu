@@ -15,9 +15,53 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getppid.h>
 
 #include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 
 // faster than sys_getpid(), because it caches the PID
 extern int getpid(void);
+
+// The management plane is the transport for the debugger family: these four operations have no ring route, and
+// the server runs the ORDINARY Call behind each op, so the semantics live in exactly one place. A published
+// request is never retried on another transport; only -1 ("nothing published") falls back to the datagram.
+static int dserver_set_tracer(int target, int tracer)
+{
+	int ret = __dserver_plane_request(DSERVER_PROCESS_CONTROL_OP_SET_TRACER,
+		(uint64_t)(uint32_t)target, (uint64_t)(uint32_t)tracer, 0, 0);
+	if (ret == -1)
+		ret = dserver_rpc_set_tracer(target, tracer);
+	return ret;
+}
+
+static int dserver_ptrace_sigexc(int target, bool enabled)
+{
+	int ret = __dserver_plane_request(DSERVER_PROCESS_CONTROL_OP_PTRACE_SIGEXC,
+		(uint64_t)(uint32_t)target, enabled ? 1u : 0u, 0, 0);
+	if (ret == -1)
+		ret = dserver_rpc_ptrace_sigexc(target, enabled);
+	return ret;
+}
+
+static int dserver_ptrace_thupdate(int target, int signum)
+{
+	int ret = __dserver_plane_request(DSERVER_PROCESS_CONTROL_OP_PTRACE_THUPDATE,
+		(uint64_t)(uint32_t)target, (uint64_t)(uint32_t)signum, 0, 0);
+	if (ret == -1)
+		ret = dserver_rpc_ptrace_thupdate(target, signum);
+	return ret;
+}
+
+static int dserver_tid_for_thread(uint32_t thread_port, int* tid)
+{
+	uint64_t reply0 = 0;
+	int ret = __dserver_plane_request_ex(DSERVER_PROCESS_CONTROL_OP_TID_FOR_THREAD,
+		(uint64_t)thread_port, 0, 0, 0, &reply0, 0);
+	if (ret == -1)
+		return dserver_rpc_tid_for_thread(thread_port, tid);
+	if (ret == 0 && tid != NULL)
+		*tid = (int32_t)(uint32_t)reply0;
+	return ret;
+}
 
 long sys_ptrace(int request, int pid, void* addr, int data)
 {
@@ -34,9 +78,9 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 			// 	ret = errno_linux_to_bsd(ret);
 
 			// Use darlingserver mechanisms to set a tracing task (->disallow anyone else to attach)
-			ret = dserver_rpc_set_tracer(0, sys_getppid());
+			ret = dserver_set_tracer(0, sys_getppid());
 			if (ret < 0) {
-				__simple_printf("dserver_rpc_set_tracer failed internally: %d", ret);
+				__simple_printf("dserver_set_tracer failed internally: %d", ret);
 				__simple_abort();
 			}
 			ret = errno_linux_to_bsd(-ret);
@@ -57,18 +101,18 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 		case XNU_PT_ATTACHEXC:
 		{
 			// Use darlingserver mechanisms to set a tracing task (->disallow anyone else to attach)
-			ret = dserver_rpc_set_tracer(pid, getpid());
+			ret = dserver_set_tracer(pid, getpid());
 			if (ret < 0) {
-				__simple_printf("dserver_rpc_set_tracer failed internally: %d", ret);
+				__simple_printf("dserver_set_tracer failed internally: %d", ret);
 				__simple_abort();
 			}
 			ret = errno_linux_to_bsd(-ret);
 
 			sys_kill(pid, SIGSTOP, 1);
 
-			ret = dserver_rpc_ptrace_sigexc(pid, true);
+			ret = dserver_ptrace_sigexc(pid, true);
 			if (ret < 0) {
-				__simple_printf("dserver_rpc_ptrace_sigexc failed internally: %d", ret);
+				__simple_printf("dserver_ptrace_sigexc failed internally: %d", ret);
 				__simple_abort();
 			}
 			ret = errno_linux_to_bsd(-ret);
@@ -104,9 +148,9 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 
 			//ret = 0; //LINUX_SYSCALL(__NR_ptrace, LINUX_PTRACE_DETACH, pid, addr, data);
 
-			ret = dserver_rpc_ptrace_sigexc(pid, false);
+			ret = dserver_ptrace_sigexc(pid, false);
 			if (ret < 0) {
-				__simple_printf("dserver_rpc_ptrace_sigexc failed internally: %d", ret);
+				__simple_printf("dserver_ptrace_sigexc failed internally: %d", ret);
 				__simple_abort();
 			}
 			ret = errno_linux_to_bsd(-ret);
@@ -121,9 +165,9 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 		{
 			__simple_kprintf("sigexc: self via ptrace\n");
 
-			ret = dserver_rpc_ptrace_sigexc(getpid(), true);
+			ret = dserver_ptrace_sigexc(getpid(), true);
 			if (ret < 0) {
-				__simple_printf("dserver_rpc_ptrace_sigexc failed internally: %d", ret);
+				__simple_printf("dserver_ptrace_sigexc failed internally: %d", ret);
 				__simple_abort();
 			}
 			ret = errno_linux_to_bsd(-ret);
@@ -152,18 +196,18 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 		{
 			// Convert thread_t to process ID
 			int tid = -1;
-			ret = dserver_rpc_tid_for_thread(addr, &tid);
+			ret = dserver_tid_for_thread((uint32_t)(uintptr_t)addr, &tid);
 			if (ret < 0) {
-				__simple_printf("dserver_rpc_tid_for_thread failed internally: %d", ret);
+				__simple_printf("dserver_tid_for_thread failed internally: %d", ret);
 				__simple_abort();
 			} else if (ret > 0) {
 				ret = errno_linux_to_bsd(-ret);
 				return ret;
 			}
 
-			ret = dserver_rpc_ptrace_thupdate(tid, data);
+			ret = dserver_ptrace_thupdate(tid, data);
 			if (ret < 0) {
-				__simple_printf("dserver_rpc_ptrace_thupdate failed internally: %d", ret);
+				__simple_printf("dserver_ptrace_thupdate failed internally: %d", ret);
 				__simple_abort();
 			}
 			ret = errno_linux_to_bsd(-ret);
