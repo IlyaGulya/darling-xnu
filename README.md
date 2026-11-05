@@ -63,8 +63,11 @@ enter guest fd binding state. Opening kernel metadata through guest `sys_open`
 can otherwise deadlock a filesystem daemon's `statfs` callback against the
 exclusive admission held by the guest create it is servicing.
 
-Guest pathname resolution, native filesystem-stat calls, mount-name parsing,
-and ordinary union create/publication/rollback and fork ordering are unchanged.
+Guest pathname resolution, native filesystem-stat calls and ordinary union
+create/publication/rollback and fork ordering are unchanged. `getfsstat` decodes
+Linux procfs mount-field escapes, then reverses native mount paths into guest
+paths without re-entering union admission. In particular, a mounted volume's
+name is usable by guest filesystem APIs, not a private backing-prefix path.
 Native metadata-open errors are translated to Darwin errors; absence of a
 guest procfs bind is not absence of the native Linux mount table.
 
