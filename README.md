@@ -54,6 +54,32 @@ Retained-parent and inode checks precede removal; descriptor detachment is
 published only after native success. Runtime-lower names retain the reversible
 staging and whiteout protocol.
 
+## Native mount metadata
+
+Filesystem-stat and file-handle emulation reads Linux `/proc/self/mounts` and
+`/proc/self/mountinfo` with native `openat(O_RDONLY | O_CLOEXEC)` and native
+`close`. These internal descriptors never acquire guest union admission or
+enter guest fd binding state. Opening kernel metadata through guest `sys_open`
+can otherwise deadlock a filesystem daemon's `statfs` callback against the
+exclusive admission held by the guest create it is servicing.
+
+Guest pathname resolution, native filesystem-stat calls, mount-name parsing,
+and ordinary union create/publication/rollback and fork ordering are unchanged.
+Native metadata-open errors are translated to Darwin errors; absence of a
+guest procfs bind is not absence of the native Linux mount table.
+
+The x86_64 guest fixture
+`darling/src/libsystem_kernel/tests/statfs_namespace_guest.c` requires an
+isolated E-UNION prefix and `DARLING_PREFIX` set to its native absolute path.
+It forks before locking the actual namespace inode, then requires separate
+children's real `statfs`, `fstatfs`, and `getfsstat` calls to complete while the
+parent retains EX. A bounded native poll rejects completion after unlock;
+cleanup releases EX and reaps the child even on failure. Successful queries
+must retain nonempty mount fields/counts, and ordinary missing-path and bad-fd
+errors are checked after unlock. This is runtime evidence only when executed
+against the selected installed image; the complete cold readonly mounted-
+filesystem consumer remains necessary to prove its own `O_CREAT`/`EROFS` result.
+
 ## Memory advice capability contract
 
 The Linux-backed `madvise` implementation dispatches the implemented Darwin

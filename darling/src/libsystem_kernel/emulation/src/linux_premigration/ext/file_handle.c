@@ -6,6 +6,7 @@
 
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
@@ -98,9 +99,10 @@ int sys_handle_to_name(RefData* ref, char name[4096])
 	struct simple_readline_buf rbuf;
 	char line[1024];
 
-	int fd_m = sys_open("/proc/self/mountinfo", BSD_O_RDONLY, 0);
+	int fd_m = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/mountinfo",
+		LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd_m < 0)
-		return fd_m;
+		return errno_linux_to_bsd(fd_m);
 	const char* mount_path = NULL;
 	
 	__simple_readline_init(&rbuf);
@@ -121,7 +123,7 @@ int sys_handle_to_name(RefData* ref, char name[4096])
 			p = strtok_r(NULL, " ", &saveptr);
 			if (p == NULL)
 			{
-				close_internal(fd_m);
+				LINUX_SYSCALL(__NR_close, fd_m);
 				return -ENOENT;
 			}
 		}
@@ -131,7 +133,7 @@ int sys_handle_to_name(RefData* ref, char name[4096])
 		break;
 	}
 
-	close_internal(fd_m);
+	LINUX_SYSCALL(__NR_close, fd_m);
 
 	if (mount_path == NULL)
 		return -ENOENT;
@@ -182,9 +184,10 @@ int sys_open_by_handle(RefData* ref, int flags)
 	struct simple_readline_buf rbuf;
 	char line[1024];
 
-	int fd_m = sys_open("/proc/self/mountinfo", BSD_O_RDONLY, 0);
+	int fd_m = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/mountinfo",
+		LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd_m < 0)
-		return fd_m;
+		return errno_linux_to_bsd(fd_m);
 	const char* mount_path = NULL;
 	
 	__simple_readline_init(&rbuf);
@@ -205,7 +208,7 @@ int sys_open_by_handle(RefData* ref, int flags)
 			p = strtok_r(NULL, " ", &saveptr);
 			if (p == NULL)
 			{
-				close_internal(fd_m);
+				LINUX_SYSCALL(__NR_close, fd_m);
 				return -ENOENT;
 			}
 		}
@@ -215,7 +218,7 @@ int sys_open_by_handle(RefData* ref, int flags)
 		break;
 	}
 
-	close_internal(fd_m);
+	LINUX_SYSCALL(__NR_close, fd_m);
 
 	if (mount_path == NULL)
 		return -ENOENT;

@@ -1,14 +1,13 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
 
 #include <stddef.h>
-#include <sys/fcntl.h>
 
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/common/simple.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readlink.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -59,15 +58,12 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
 	if (ret < 0)
 		return ret;
 
-	fd_m = sys_open("/proc/self/mounts", O_RDONLY, 0);
+	/* Keep native metadata descriptors outside guest union admission and fd
+	 * bookkeeping, including when called back from a filesystem daemon. */
+	fd_m = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/mounts",
+		LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd_m < 0)
-		/*
-		 * The fd is valid and the core statfs data is already filled in
-		 * from the Linux fstatfs syscall above. /proc/self/mounts is only
-		 * used to populate cosmetic mount-name strings, and can be absent
-		 * in copy-mode prefixes without a procfs bind mount.
-		 */
-		return 0;
+		return errno_linux_to_bsd(fd_m);
 	
 	__simple_readline_init(&rbuf);
 
@@ -102,6 +98,6 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
 		strlcpy(buf->f_mntfromname, mntfrom, sizeof(buf->f_mntfromname));
 	}
 
-	close_internal(fd_m);
+	LINUX_SYSCALL(__NR_close, fd_m);
 	return 0;
 }

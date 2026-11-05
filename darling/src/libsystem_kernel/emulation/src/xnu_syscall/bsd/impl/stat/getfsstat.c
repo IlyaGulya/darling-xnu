@@ -1,14 +1,13 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/getfsstat.h>
 
 #include <stddef.h>
-#include <sys/fcntl.h>
 
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/common/simple.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 extern char *strtok_r(char *str, const char *delim, char **saveptr);
@@ -31,7 +30,8 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 	char line[512];
 	int count = 0;
 
-	fd = sys_open("/proc/self/mounts", O_RDONLY, 0);
+	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/mounts",
+		LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
 		return errno_linux_to_bsd(fd);
 	
@@ -79,6 +79,6 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 		count++;
 	}
 
-	close_internal(fd);
+	LINUX_SYSCALL(__NR_close, fd);
 	return count;
 }
