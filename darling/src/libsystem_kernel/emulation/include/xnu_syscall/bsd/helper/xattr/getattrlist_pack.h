@@ -13,17 +13,26 @@
 #define DARLING_ATTR_CMN_NAME            0x00000001
 #define DARLING_ATTR_CMN_OBJTYPE         0x00000008
 #define DARLING_ATTR_CMN_OBJTAG          0x00000010
+#define DARLING_ATTR_CMN_CRTIME          0x00000200
 #define DARLING_ATTR_CMN_FNDRINFO        0x00004000
+#define DARLING_ATTR_CMN_FILEID          0x02000000
 #define DARLING_ATTR_CMN_ERROR           0x20000000
 #define DARLING_ATTR_CMN_RETURNED_ATTRS  0x80000000
 
 #define DARLING_ATTR_DIR_ENTRYCOUNT      0x00000002
 #define DARLING_ATTR_FILE_RSRCLENGTH     0x00001000
 
+#define DARLING_ATTR_VOL_SIZE           0x00000004
+#define DARLING_ATTR_VOL_NAME           0x00002000
+#define DARLING_ATTR_VOL_UUID           0x00040000
+#define DARLING_ATTR_VOL_INFO           0x80000000
+
 #define DARLING_ATTR_CMN_SUPPORTED \
 	(DARLING_ATTR_CMN_RETURNED_ATTRS | DARLING_ATTR_CMN_NAME | DARLING_ATTR_CMN_OBJTYPE | \
-	 DARLING_ATTR_CMN_OBJTAG | DARLING_ATTR_CMN_FNDRINFO | DARLING_ATTR_CMN_ERROR)
-#define DARLING_ATTR_VOL_SUPPORTED       0
+	 DARLING_ATTR_CMN_OBJTAG | DARLING_ATTR_CMN_CRTIME | DARLING_ATTR_CMN_FNDRINFO | \
+	 DARLING_ATTR_CMN_FILEID | DARLING_ATTR_CMN_ERROR)
+#define DARLING_ATTR_VOL_SUPPORTED \
+	(DARLING_ATTR_VOL_SIZE | DARLING_ATTR_VOL_NAME | DARLING_ATTR_VOL_UUID | DARLING_ATTR_VOL_INFO)
 #define DARLING_ATTR_DIR_SUPPORTED       DARLING_ATTR_DIR_ENTRYCOUNT
 #define DARLING_ATTR_FILE_SUPPORTED      DARLING_ATTR_FILE_RSRCLENGTH
 #define DARLING_ATTR_FORK_SUPPORTED      0
@@ -76,12 +85,23 @@ struct darling_attrpack_entry {
 	size_t name_len;
 	unsigned int objtype;
 	uint32_t objtag;
+	intptr_t creation_sec;
+	intptr_t creation_nsec;
+	uint64_t file_id;
+	uint64_t volume_size;
+	const char* volume_name;
+	size_t volume_name_len;
+	unsigned char volume_uuid[16];
 	const void* finderinfo;
 	uint32_t error;
 	uint32_t dir_entrycount;
 	uint64_t file_rsrclength;
 	int has_objtype;
 	int has_objtag;
+	int has_creation_time;
+	int has_file_id;
+	int has_volume_size;
+	int has_volume_identity;
 	int has_finderinfo;
 	int has_error;
 	int has_dir_entrycount;
@@ -162,10 +182,20 @@ static inline size_t darling_attrpack_entry_size(const struct xnu_attrlist* alis
 		size += sizeof(uint32_t);
 	if ((alist->commonattr & DARLING_ATTR_CMN_OBJTAG) && entry->has_objtag)
 		size += sizeof(uint32_t);
+	if ((alist->commonattr & DARLING_ATTR_CMN_CRTIME) && entry->has_creation_time)
+		size += 2 * sizeof(intptr_t);
 	if ((alist->commonattr & DARLING_ATTR_CMN_FNDRINFO) && entry->has_finderinfo)
 		size += 32;
+	if ((alist->commonattr & DARLING_ATTR_CMN_FILEID) && entry->has_file_id)
+		size += sizeof(uint64_t);
 	if (alist->commonattr & DARLING_ATTR_CMN_ERROR)
 		size += sizeof(uint32_t);
+	if ((alist->volattr & DARLING_ATTR_VOL_SIZE) && entry->has_volume_size)
+		size += sizeof(uint64_t);
+	if ((alist->volattr & DARLING_ATTR_VOL_NAME) && entry->has_volume_identity)
+		size += sizeof(struct darling_attrreference) + darling_attr_align4(entry->volume_name_len + 1);
+	if ((alist->volattr & DARLING_ATTR_VOL_UUID) && entry->has_volume_identity)
+		size += sizeof(entry->volume_uuid);
 	if ((alist->dirattr & DARLING_ATTR_DIR_ENTRYCOUNT) && entry->has_dir_entrycount)
 		size += sizeof(uint32_t);
 	if ((alist->fileattr & DARLING_ATTR_FILE_RSRCLENGTH) && entry->has_file_rsrclength)
@@ -187,6 +217,7 @@ static inline size_t darling_attrpack_entry(char* out, const struct xnu_attrlist
 	}
 
 	unsigned int r_common = returned ? DARLING_ATTR_CMN_RETURNED_ATTRS : 0;
+	unsigned int r_vol = alist->volattr & DARLING_ATTR_VOL_INFO;
 	unsigned int r_dir = 0;
 	unsigned int r_file = 0;
 
@@ -206,15 +237,43 @@ static inline size_t darling_attrpack_entry(char* out, const struct xnu_attrlist
 		p += sizeof(uint32_t);
 		r_common |= DARLING_ATTR_CMN_OBJTAG;
 	}
+	if ((alist->commonattr & DARLING_ATTR_CMN_CRTIME) && entry->has_creation_time) {
+		memcpy(p, &entry->creation_sec, sizeof(entry->creation_sec));
+		p += sizeof(entry->creation_sec);
+		memcpy(p, &entry->creation_nsec, sizeof(entry->creation_nsec));
+		p += sizeof(entry->creation_nsec);
+		r_common |= DARLING_ATTR_CMN_CRTIME;
+	}
 	if ((alist->commonattr & DARLING_ATTR_CMN_FNDRINFO) && entry->has_finderinfo) {
 		memcpy(p, entry->finderinfo, 32);
 		p += 32;
 		r_common |= DARLING_ATTR_CMN_FNDRINFO;
 	}
+	if ((alist->commonattr & DARLING_ATTR_CMN_FILEID) && entry->has_file_id) {
+		memcpy(p, &entry->file_id, sizeof(entry->file_id));
+		p += sizeof(entry->file_id);
+		r_common |= DARLING_ATTR_CMN_FILEID;
+	}
 	if (alist->commonattr & DARLING_ATTR_CMN_ERROR) {
 		*((uint32_t*)p) = entry->error;
 		p += sizeof(uint32_t);
 		r_common |= DARLING_ATTR_CMN_ERROR;
+	}
+	if ((alist->volattr & DARLING_ATTR_VOL_SIZE) && entry->has_volume_size) {
+		memcpy(p, &entry->volume_size, sizeof(entry->volume_size));
+		p += sizeof(entry->volume_size);
+		r_vol |= DARLING_ATTR_VOL_SIZE;
+	}
+	char* volume_name_ref = 0;
+	if ((alist->volattr & DARLING_ATTR_VOL_NAME) && entry->has_volume_identity) {
+		volume_name_ref = p;
+		p += sizeof(struct darling_attrreference);
+		r_vol |= DARLING_ATTR_VOL_NAME;
+	}
+	if ((alist->volattr & DARLING_ATTR_VOL_UUID) && entry->has_volume_identity) {
+		memcpy(p, entry->volume_uuid, sizeof(entry->volume_uuid));
+		p += sizeof(entry->volume_uuid);
+		r_vol |= DARLING_ATTR_VOL_UUID;
 	}
 	if ((alist->dirattr & DARLING_ATTR_DIR_ENTRYCOUNT) && entry->has_dir_entrycount) {
 		*((uint32_t*)p) = entry->dir_entrycount;
@@ -237,9 +296,20 @@ static inline size_t darling_attrpack_entry(char* out, const struct xnu_attrlist
 			memset(p + name_bytes, 0, name_aligned - name_bytes);
 		p += name_aligned;
 	}
+	if (volume_name_ref) {
+		struct darling_attrreference* ref = (struct darling_attrreference*)volume_name_ref;
+		size_t bytes = entry->volume_name_len + 1;
+		size_t aligned = darling_attr_align4(bytes);
+		ref->attr_dataoffset = (int)(p - volume_name_ref);
+		ref->attr_length = (unsigned int)bytes;
+		memcpy(p, entry->volume_name, bytes);
+		if (aligned != bytes)
+			memset(p + bytes, 0, aligned - bytes);
+		p += aligned;
+	}
 	if (returned) {
 		returned->commonattr = r_common;
-		returned->volattr = 0;
+		returned->volattr = r_vol;
 		returned->dirattr = r_dir;
 		returned->fileattr = r_file;
 		returned->forkattr = 0;

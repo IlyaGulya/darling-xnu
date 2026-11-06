@@ -12,6 +12,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/xattr/getattrlist_pack.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/xattr/getattrlist_identity.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
@@ -140,7 +141,7 @@ const char* path,
 
 struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, unsigned long options)
 {
-	int rv = darling_attrlist_validate(alist, 0);
+	int rv = darling_attrlist_validate(alist, 1);
 	if (rv < 0)
 		return rv;
 	if (!attributeBuffer)
@@ -199,6 +200,73 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 #endif
 	if (stat_rv < 0)
 		return errno_linux_to_bsd(stat_rv);
+
+	unsigned int identity_common = alist->commonattr &
+		(DARLING_ATTR_CMN_CRTIME | DARLING_ATTR_CMN_FILEID);
+	unsigned int identity_volume = alist->volattr &
+		(DARLING_ATTR_VOL_NAME | DARLING_ATTR_VOL_UUID);
+	if (identity_common || identity_volume) {
+		struct darling_statx_identity identity;
+		memset(&identity, 0, sizeof(identity));
+#if HAS_PATH
+		long xr = LINUX_SYSCALL(__NR_statx, vc.dfd, vc.path, lflags,
+			0x7ff | DARLING_STATX_BTIME, &identity);
+#else
+		long xr = LINUX_SYSCALL(__NR_statx, fd, "", 0x1000,
+			0x7ff | DARLING_STATX_BTIME, &identity);
+#endif
+		if (xr >= 0) {
+			if ((identity_common & DARLING_ATTR_CMN_FILEID) &&
+				(identity.mask & DARLING_STATX_INO)) {
+				entry.has_file_id = 1;
+				entry.file_id = identity.inode;
+			}
+			if ((identity_common & DARLING_ATTR_CMN_CRTIME) &&
+				(identity.mask & DARLING_STATX_BTIME)) {
+				entry.creation_sec = (intptr_t)identity.birth_time.seconds;
+				entry.creation_nsec = identity.birth_time.nanoseconds;
+				if ((int64_t)entry.creation_sec != identity.birth_time.seconds)
+					return -EOVERFLOW;
+				entry.has_creation_time = 1;
+			}
+			if (identity_volume) {
+				char* volume_name = __builtin_alloca(256);
+				entry.has_volume_identity = darling_getattr_volume_identity(
+					identity.dev_major, identity.dev_minor,
+					entry.volume_uuid, volume_name, 256);
+				if (entry.has_volume_identity) {
+					entry.volume_name = volume_name;
+					entry.volume_name_len = strlen(volume_name);
+				}
+			}
+		} else {
+			return errno_linux_to_bsd(xr);
+		}
+		if (!(alist->commonattr & DARLING_ATTR_CMN_RETURNED_ATTRS) &&
+			(((identity_common & DARLING_ATTR_CMN_FILEID) && !entry.has_file_id) ||
+			 ((identity_common & DARLING_ATTR_CMN_CRTIME) && !entry.has_creation_time) ||
+			 (identity_volume && !entry.has_volume_identity)))
+			return -ENOTSUP;
+	}
+	if (alist->volattr & DARLING_ATTR_VOL_SIZE) {
+		struct linux_statfs64 volume;
+#if HAS_PATH
+#if defined(__NR_statfs64)
+		long sr = LINUX_SYSCALL(__NR_statfs64, vc.path, sizeof(volume), &volume);
+#else
+		long sr = LINUX_SYSCALL(__NR_statfs, vc.path, &volume);
+#endif
+#else
+#if defined(__NR_fstatfs64)
+		long sr = LINUX_SYSCALL(__NR_fstatfs64, fd, sizeof(volume), &volume);
+#else
+		long sr = LINUX_SYSCALL(__NR_fstatfs, fd, &volume);
+#endif
+#endif
+		if (sr < 0) return errno_linux_to_bsd(sr);
+		entry.volume_size = (uint64_t)volume.f_blocks * volume.f_bsize;
+		entry.has_volume_size = 1;
+	}
 
 	if (alist->commonattr & DARLING_ATTR_CMN_OBJTYPE) {
 		entry.has_objtype = 1;

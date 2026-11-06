@@ -13,6 +13,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/xattr/getattrlist_pack.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/xattr/getattrlist_identity.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
 
@@ -93,6 +94,9 @@ long sys_getattrlistbulk(int fd, struct xnu_attrlist* alist, void* attributeBuff
 	if (rv < 0)
 		return rv;
 
+	/* Volume attributes belong to getattrlist, not directory-entry records. */
+	if (alist->volattr) return -EINVAL;
+
 	const int need_type = darling_attr_wants_objtype(alist);
 	char* outp = (char*)attributeBuffer;
 	size_t out_remaining = bufferSize;
@@ -155,6 +159,36 @@ long sys_getattrlistbulk(int fd, struct xnu_attrlist* alist, void* attributeBuff
 				entry.has_objtag = 1;
 				entry.objtag = DARLING_VT_UNKNOWN;
 			}
+			unsigned int identity_attributes = alist->commonattr &
+				(DARLING_ATTR_CMN_CRTIME | DARLING_ATTR_CMN_FILEID);
+			if (identity_attributes) {
+				struct vchroot_expand_args path;
+				struct darling_statx_identity identity;
+				memset(&identity, 0, sizeof(identity));
+				long ir = bulk_entry_path(fd, de->d_name, 0, &path);
+				if (ir >= 0)
+					ir = LINUX_SYSCALL(__NR_statx, path.dfd, path.path,
+						LINUX_AT_SYMLINK_NOFOLLOW, 0x7ff | DARLING_STATX_BTIME, &identity);
+				if (ir >= 0 && (identity.mask & DARLING_STATX_INO)) {
+					entry.has_file_id = 1;
+					entry.file_id = identity.inode;
+				}
+				if (ir >= 0 && (identity.mask & DARLING_STATX_BTIME)) {
+					entry.creation_sec = (intptr_t)identity.birth_time.seconds;
+					entry.creation_nsec = identity.birth_time.nanoseconds;
+					if ((int64_t)entry.creation_sec == identity.birth_time.seconds)
+						entry.has_creation_time = 1;
+				}
+				if (ir < 0) entry.error = (uint32_t)-errno_linux_to_bsd(ir);
+				if (!(alist->commonattr & DARLING_ATTR_CMN_RETURNED_ATTRS) &&
+					(ir < 0 ||
+					 ((identity_attributes & DARLING_ATTR_CMN_FILEID) && !entry.has_file_id) ||
+					 ((identity_attributes & DARLING_ATTR_CMN_CRTIME) && !entry.has_creation_time))) {
+					long seek = sys_lseek(fd, committed_off, LINUX_SEEK_SET);
+					if (seek < 0) return seek;
+					return count ? count : ir < 0 ? errno_linux_to_bsd(ir) : -ENOTSUP;
+				}
+			}
 			if (alist->commonattr & DARLING_ATTR_CMN_FNDRINFO) {
 				static const char zero_finderinfo[32] = {0};
 				entry.has_finderinfo = 1;
@@ -162,7 +196,6 @@ long sys_getattrlistbulk(int fd, struct xnu_attrlist* alist, void* attributeBuff
 			}
 			if (alist->commonattr & DARLING_ATTR_CMN_ERROR) {
 				entry.has_error = 1;
-				entry.error = 0;
 			}
 			if ((alist->dirattr & DARLING_ATTR_DIR_ENTRYCOUNT) && objtype == DARLING_DTAPE_VDIR) {
 				entry.has_dir_entrycount = 1;

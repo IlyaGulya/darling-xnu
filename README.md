@@ -71,6 +71,21 @@ name is usable by guest filesystem APIs, not a private backing-prefix path.
 Native metadata-open errors are translated to Darwin errors; absence of a
 guest procfs bind is not absence of the native Linux mount table.
 
+`statfs` also reverse-translates its selected native mount name. Callers may
+use that result directly as a guest path, including the host-escape volume
+root; a native `/` is not confused with the guest's own root.
+
+File identity attributes use Linux `statx` inode and reported birth time,
+never ctime substituted for creation time. Block-volume UUIDs come from the
+actual root-owned udev filesystem metadata. Missing filesystem capabilities
+remain unsupported, not random or pathname-derived identities.
+
+`fsgetpath` detects distinct native filesystems sharing the requested fsid
+before searching and returns `ENOTSUP` for that ambiguity. Same-device mount
+aliases are searched without crossing child mounts or following symlinks.
+A candidate pathname must resolve through the guest namespace to the same
+native device and inode; incomplete traversal remains an error.
+
 The x86_64 guest fixture
 `darling/src/libsystem_kernel/tests/statfs_namespace_guest.c` requires an
 isolated E-UNION prefix and `DARLING_PREFIX` set to its native absolute path.

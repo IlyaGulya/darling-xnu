@@ -107,5 +107,14 @@ long sys_statfs64(const char* path, struct bsd_statfs64* buf)
 	}
 
 	LINUX_SYSCALL(__NR_close, fd);
+	if (buf->f_mntonname[0])
+	{
+		struct vchroot_unexpand_args mount;
+		strlcpy(mount.path, buf->f_mntonname, sizeof(mount.path));
+		ret = vchroot_unexpand(&mount);
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+		strlcpy(buf->f_mntonname, mount.path, sizeof(buf->f_mntonname));
+	}
 	return 0;
 }
