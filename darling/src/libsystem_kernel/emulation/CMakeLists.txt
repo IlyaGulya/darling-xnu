@@ -50,6 +50,7 @@ add_definitions(-DBSDTHREAD_WRAP_LINUX_PTHREAD
 # include src/startup for rtsig.h
 include_directories(
 	${CMAKE_CURRENT_SOURCE_DIR}/include
+	${CMAKE_SOURCE_DIR}/src/external/darling-dmg/src
 	${CMAKE_BINARY_DIR}/src/startup
 	${CMAKE_BINARY_DIR}/src/external/xnu/darling/src/libsystem_kernel/libsyscall
 	${CMAKE_CURRENT_BINARY_DIR}/src/other

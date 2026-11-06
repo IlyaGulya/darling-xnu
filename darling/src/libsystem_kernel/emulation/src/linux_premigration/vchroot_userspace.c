@@ -1,6 +1,7 @@
 
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <DADeviceProtocol.h>
 #ifdef EUNION
 #include <linux_premigration/eunion_resolver.h>
 #include <darling/emulation/common/signal_atomic.h>
@@ -59,6 +60,7 @@ typedef struct stat stat_t;
 #	include <darling/emulation/conversion/duct_errno.h>
 #	include <darling/emulation/conversion/mman/duct_mman.h>
 #	include <darling/emulation/conversion/stat/common.h>
+#	include <linux_premigration/image_device.h>
 #	include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
 #	include <string.h>
 
@@ -76,9 +78,36 @@ typedef struct linux_stat stat_t;
 #endif
 
 static bool next_component(const char* from, const char** end);
+static int image_device_name(const char* name);
 
 static char prefix_path[4096] = {0}; // MUST NOT end with '/'
 static int prefix_path_len = -1;
+static int image_device_namespace_active;
+
+/* Startup validated this immutable lifecycle record before guest execution.
+ * Read only its mode prefix, using native calls safe in dyld before libc. */
+static void init_image_device_namespace(void)
+{
+	image_device_namespace_active = 0;
+#ifndef TEST
+	static const char suffix[] = "/.darling-prefix-state-v2";
+	static const char expected[] =
+		"DARLING_PREFIX_STATE_V2\nschema_version=2\nruntime_mode=rootless-eunion\n";
+	char path[4096], mode[sizeof(expected) - 1];
+	if (prefix_path_len <= 0 ||
+		(size_t)prefix_path_len + sizeof(suffix) > sizeof(path))
+		return;
+	memcpy(path, prefix_path, prefix_path_len);
+	memcpy(path + prefix_path_len, suffix, sizeof(suffix));
+	int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path,
+		LINUX_O_RDONLY | LINUX_O_CLOEXEC | LINUX_O_NOFOLLOW, 0);
+	if (fd < 0) return;
+	int length = LINUX_SYSCALL(__NR_read, fd, mode, sizeof(mode));
+	LINUX_SYSCALL(__NR_close, fd);
+	image_device_namespace_active =
+		length == sizeof(mode) && !memcmp(mode, expected, sizeof(mode));
+#endif
+}
 
 #include <darlingserver/rpc-supplement.h>
 #ifndef TEST
@@ -1549,6 +1578,7 @@ int __darling_vchroot(int dfd)
 
 	memcpy(prefix_path, path_snapshot, (size_t)path_len + 1);
 	prefix_path_len = path_len;
+	init_image_device_namespace();
 
 #ifdef EUNION
 	eunion_init_from_prefix();
@@ -1599,6 +1629,7 @@ static void init_vchroot_path(void)
 	}
 
 	prefix_path_len = (int)tmp_len;
+	init_image_device_namespace();
 
 #ifdef EUNION
 	eunion_init_from_prefix();
@@ -1609,6 +1640,21 @@ static void init_vchroot_path(void)
 #endif
 }
 #endif
+
+/* Only this reserved component grammar participates in the device namespace. */
+static int image_device_name(const char* name)
+{
+	const char* p = name;
+	if (*p == 'r') ++p;
+	if (strncmp(p, "diskd", 5)) return 0;
+	p += 5;
+	for (int i = 0; i < 16; ++i, ++p)
+		if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) return 0;
+	if (!*p) return 1;
+	if (*p++ != 's' || *p < '1' || *p > '9') return 0;
+	while (*p >= '0' && *p <= '9') ++p;
+	return !*p;
+}
 
 int vchroot_expand(struct vchroot_expand_args* args)
 {
@@ -1777,6 +1823,44 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 				memcpy(ctxt->current_path + ctxt->current_path_len, input_path, len);
 				ctxt->current_path_len += len;
 				ctxt->current_path[ctxt->current_path_len] = '\0';
+				/* Route before looking up the leaf, including no-follow/stat
+				 * callers. Root authority prevents host escapes from routing. */
+				if (image_device_namespace_active && ctxt->current_root_len > 0 &&
+					prevlen == ctxt->current_root_len + 5 &&
+					!memcmp(ctxt->current_path + ctxt->current_root_len, "/dev/", 5) &&
+					image_device_name(ctxt->current_path + prevlen)) {
+					char name[256];
+					if (len >= sizeof(name)) return -LINUX_ENAMETOOLONG;
+					memcpy(name, ctxt->current_path + prevlen, len + 1);
+					const char* identity = name + (name[0] == 'r' ? 6 : 5);
+					const char* ns = DA_DEVICE_NAMESPACE;
+					size_t nslen = strlen(ns);
+					if (prefix_path_len + nslen + 17 + len >= sizeof(ctxt->current_path))
+						return -LINUX_ENAMETOOLONG;
+					memcpy(ctxt->current_path, prefix_path, prefix_path_len);
+					memcpy(ctxt->current_path + prefix_path_len, ns, nslen);
+					int base = prefix_path_len + nslen;
+					memcpy(ctxt->current_path + base, identity, 16);
+					ctxt->current_path[base + 16] = '/';
+					prevlen = base + 17;
+					memcpy(ctxt->current_path + prevlen, name, len + 1);
+					ctxt->current_path_len = prevlen + len;
+					ctxt->current_root = prefix_path;
+					ctxt->current_root_len = prefix_path_len;
+				}
+#ifdef EUNION
+				else if (image_device_namespace_active && ctxt->current_root_len > 0 &&
+					prevlen == ctxt->current_root_len + 5 &&
+					!memcmp(ctxt->current_path + ctxt->current_root_len, "/dev/", 5)) {
+					/* Real prefix /dev dirfds preserve authority across exec. */
+					memmove(ctxt->current_path, ctxt->current_path + ctxt->current_root_len,
+						ctxt->current_path_len - ctxt->current_root_len + 1);
+					ctxt->current_path_len -= ctxt->current_root_len;
+					prevlen -= ctxt->current_root_len;
+					ctxt->current_root = "";
+					ctxt->current_root_len = 0;
+				}
+#endif
 
 				// Only analyze the last path component if we haven't had an unresolvent ENOENT before
 				if (!ctxt->unknown_component)
@@ -1922,6 +2006,17 @@ done_getdents:
 					if (status == 0 && (st.st_mode & LINUX_S_IFMT) == LINUX_S_IFLNK)
 					{
 						// Follow symlink if follow is true or if we haven't reached the end of the input path yet
+						/* Rootless prefixes expose ordinary host devices via a
+						 * guest /dev escape symlink. Keep authority until a reserved
+						 * image leaf can be routed instead of taking that escape. */
+						if (image_device_namespace_active && ctxt->current_root_len > 0 &&
+							ctxt->current_path_len == ctxt->current_root_len + 4 &&
+							!strcmp(ctxt->current_path + ctxt->current_root_len, "/dev")) {
+							const char* leaf = end;
+							while (*leaf == '/' || (leaf[0] == '.' && leaf[1] == '/'))
+								leaf += *leaf == '/' ? 1 : 2;
+							if (image_device_name(leaf)) goto ignore_symlink;
+						}
 						if (ctxt->follow || *end)
 						{
 							char link[512];
@@ -2073,7 +2168,7 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
 #ifdef EUNION
 	int bound = eunion_fd_bound_guest(args->fd, args->path, args->maxlen);
 	if (bound < 0) return bound;
-	if (bound > 0) return 0;
+	if (bound > 0) goto image_device_fdpath;
 #endif
 	char link[4096];
 	int rv = vchroot_read_fd_path(args->fd, link, sizeof(link));
@@ -2112,6 +2207,35 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
 		memcpy(args->path, EXIT_PATH, sizeof(EXIT_PATH) - 1);
 		memcpy(args->path + sizeof(EXIT_PATH) - 1, link, rv+1);
 	}
+
+image_device_fdpath:
+	;
+#ifndef TEST
+	/* Report the BSD namespace for real data nodes, including dup/inherited
+	 * fds, without maintaining any parallel descriptor ownership table. */
+	const char* ns = DA_DEVICE_NAMESPACE;
+	size_t nslen = strlen(ns);
+	if (image_device_namespace_active && !strncmp(args->path, ns, nslen) && strlen(args->path + nslen) > 17) {
+		const char* name = args->path + nslen + 17;
+		const char* identity = name + (name[0] == 'r' ? 6 : 5);
+		if (args->path[nslen + 16] == '/' && image_device_name(name) &&
+			!memcmp(args->path + nslen, identity, 16)) {
+			stat_t st;
+#ifdef __NR_fstat64
+			int status = LINUX_SYSCALL(__NR_fstat64, args->fd, &st);
+#else
+			int status = LINUX_SYSCALL(__NR_fstat, args->fd, &st);
+#endif
+			struct DADeviceInfo info;
+			if (!status && image_device_fd_info(args->fd, &st, &info)) {
+				size_t length = strlen(name);
+				if (length + 6 > args->maxlen) return -LINUX_ENAMETOOLONG;
+				memmove(args->path + 5, name, length + 1);
+				memcpy(args->path, "/dev/", 5);
+			}
+		}
+	}
+#endif
 
 #ifndef TEST
 	__simple_printf("fdpath %d -> %s\n", args->fd, args->path);

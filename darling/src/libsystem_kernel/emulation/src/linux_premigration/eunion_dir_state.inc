@@ -34,6 +34,7 @@ struct eunion_directory {
 	int lower_fd;
 	int error;
 	bool private_root;
+	bool image_devices;
 	unsigned long long device;
 	unsigned long long inode;
 	size_t cursor;
@@ -248,6 +249,7 @@ static int eunion_directory_adopt(int fd)
 	directory->cursor = 0;
 	directory->error = 0;
 	directory->private_root = guest[0] == '/' && guest[1] == '\0';
+	directory->image_devices = image_device_namespace_active && !strcmp(guest, "/dev");
 	directory->entries.growable = 1;
 	directory->phase = EUNION_DIRECTORY_OPENED;
 	alias->fd = fd;
@@ -379,7 +381,7 @@ static int eunion_directory_append(struct eunion_name_buffer* entries,
 
 static int eunion_directory_scan(int physical, int upper, bool private_root,
 		struct eunion_name_buffer* visible, struct eunion_name_buffer* hidden,
-		struct eunion_name_buffer* entries)
+		struct eunion_name_buffer* entries, int device_policy)
 {
 	int scan = eunion_directory_open_physical(physical, LINUX_O_RDONLY, 0);
 	if (scan < 0)
@@ -404,6 +406,23 @@ static int eunion_directory_scan(int physical, int upper, bool private_root,
 			const char* name = entry->d_name;
 			if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])))
 				continue;
+			if (device_policy == 1 && image_device_name(name)) continue;
+			if (device_policy == 2) {
+				if (!image_device_name(name)) continue;
+#ifndef TEST
+				char child[4096];
+				int length = __simple_snprintf(child, sizeof(child), "/proc/self/fd/%d/%s", physical, name);
+				if (length < 0 || length >= sizeof(child)) { result = -LINUX_ENAMETOOLONG; goto done; }
+				stat_t st;
+				if (eunion_lstat(child, &st) < 0 || !image_device_candidate(&st)) continue;
+				struct DADeviceInfo info;
+				long size = LINUX_SYSCALL(__NR_lgetxattr, child, DA_DEVICE_XATTR, &info, sizeof(info));
+				if (size != sizeof(info) || !image_device_valid(&st, &info) ||
+					(info.flags & DA_DEVICE_EJECTED)) continue;
+				entry->d_ino = st.st_ino;
+				entry->d_type = (info.flags & DA_DEVICE_RAW) ? 2 : 6;
+#endif
+			}
 			if (private_root && !strcmp(name, ".union-work"))
 				continue;
 			if (upper)
@@ -440,12 +459,71 @@ static int eunion_directory_scan(int physical, int upper, bool private_root,
 	return result;
 }
 
+/* Reuse merged-directory cursors; data descriptors remain native. */
+static int image_device_directory_scan(struct eunion_name_buffer* visible,
+		struct eunion_name_buffer* hidden, struct eunion_name_buffer* entries)
+{
+	int host = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/dev",
+		LINUX_O_RDONLY | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC, 0);
+	if (host < 0) return host;
+	host = eunion_retain_fd(host, 0);
+	if (host < 0) return host;
+	int status = eunion_directory_scan(host, 0, false, visible, hidden, entries, 1);
+	eunion_release_fd(host);
+	if (status < 0) return status;
+	char path[4096];
+	if (eunion_host_path(prefix_path, prefix_path_len, DA_DEVICE_NAMESPACE, path, sizeof(path)) < 0)
+		return -LINUX_ENAMETOOLONG;
+	int root = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path,
+		LINUX_O_RDONLY | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC, 0);
+	if (root == -LINUX_ENOENT) return 0;
+	if (root < 0) return root;
+	root = eunion_retain_fd(root, 0);
+	if (root < 0) return root;
+	char buffer[8192];
+	while ((status = LINUX_SYSCALL(__NR_getdents64, root, buffer, sizeof(buffer))) > 0) {
+		int position = 0;
+		while (position < status) {
+			struct linux_dirent64* entry = (void*)(buffer + position);
+			size_t header = __builtin_offsetof(struct linux_dirent64, d_name);
+			if (status - position <= header || entry->d_reclen <= header ||
+				entry->d_reclen > status - position ||
+				!memchr(entry->d_name, 0, entry->d_reclen - header)) {
+				status = -LINUX_EIO; goto done;
+			}
+			position += entry->d_reclen;
+			if (strlen(entry->d_name) != 16) continue;
+			int valid = 1;
+			for (int i = 0; i < 16; ++i)
+				if (!((entry->d_name[i] >= '0' && entry->d_name[i] <= '9') ||
+					(entry->d_name[i] >= 'a' && entry->d_name[i] <= 'f'))) valid = 0;
+			if (!valid) continue;
+			int image = LINUX_SYSCALL(__NR_openat, root, entry->d_name,
+				LINUX_O_RDONLY | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC, 0);
+			if (image == -LINUX_ENOENT || image == -LINUX_ENOTDIR) continue;
+			if (image < 0) { status = image; goto done; }
+			image = eunion_retain_fd(image, 0);
+			if (image < 0) { status = image; goto done; }
+			int result = eunion_directory_scan(image, 0, false, visible, hidden, entries, 2);
+			eunion_release_fd(image);
+			if (result < 0) { status = result; goto done; }
+		}
+	}
+done:
+	eunion_release_fd(root);
+	return status;
+}
+
 static int eunion_directory_materialize(struct eunion_directory* directory)
 {
 	struct eunion_name_buffer visible = { .growable = 1 };
 	struct eunion_name_buffer hidden = { .growable = 1 };
 	struct eunion_name_buffer entries = { .growable = 1 };
 	int result = 0, opaque = 0;
+	if (directory->image_devices) {
+		result = image_device_directory_scan(&visible, &hidden, &entries);
+		goto complete;
+	}
 	if (directory->upper_fd >= 0)
 	{
 		/* O_PATH pins cannot use fgetxattr. The trailing dot follows the
@@ -455,11 +533,12 @@ static int eunion_directory_materialize(struct eunion_directory* directory)
 		__simple_sprintf(proc, "/proc/self/fd/%d/.", directory->upper_fd);
 		opaque = eunion_has_marker(proc, EUNION_OPAQUE_XATTR);
 		result = eunion_directory_scan(directory->upper_fd, 1, directory->private_root,
-			&visible, &hidden, &entries);
+			&visible, &hidden, &entries, 0);
 	}
 	if (result >= 0 && !opaque && directory->lower_fd >= 0)
 		result = eunion_directory_scan(directory->lower_fd, 0, directory->private_root,
-			&visible, &hidden, &entries);
+			&visible, &hidden, &entries, 0);
+complete:
 	eunion_name_buffer_release(&visible);
 	eunion_name_buffer_release(&hidden);
 	if (result < 0)

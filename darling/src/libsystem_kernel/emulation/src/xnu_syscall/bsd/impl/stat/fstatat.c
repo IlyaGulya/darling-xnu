@@ -1,3 +1,5 @@
+#define _DARWIN_NO_64_BIT_INODE
+#include <sys/stat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
 
 #include <sys/errno.h>
@@ -10,6 +12,7 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <linux_premigration/image_device.h>
 
 
 long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
@@ -47,6 +50,8 @@ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	image_device_stat_path(vc.path, &lstat, flag & BSD_AT_SYMLINK_NOFOLLOW);
+	IMAGE_DEVICE_STAT_COPYOUT(&lstat, stat, struct stat, stat_linux_to_bsd);
 	stat_linux_to_bsd(&lstat, stat);
 
 	return 0;
@@ -86,6 +91,8 @@ long sys_fstatat64(int fd, const char* path, struct stat64* stat, int flag)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	image_device_stat_path(vc.path, &lstat, flag & BSD_AT_SYMLINK_NOFOLLOW);
+	IMAGE_DEVICE_STAT_COPYOUT(&lstat, stat, struct stat64, stat_linux_to_bsd64);
 	stat_linux_to_bsd64(&lstat, stat);
 
 	return 0;
