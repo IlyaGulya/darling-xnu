@@ -11,11 +11,16 @@
 /* A controlled syscall boundary, not a replacement ring implementation. The
  * peer consumes and publishes using the paired server's actual SPSC helpers. */
 static long peer_syscall(long number);
-static int __dserver_adopt_ring_fd(int fd) { (void)fd; abort(); }
+int __dserver_adopt_ring_fd(int fd) { (void)fd; abort(); }
 #define LINUX_SYSCALL(number, ...) peer_syscall(number)
 #define LINUX_SYSCALL0(number) peer_syscall(number)
 #define LINUX_SYSCALL1(number, ...) peer_syscall(number)
 #define LINUX_SYSCALL2(number, ...) peer_syscall(number)
+#define LINUX_SYSCALL3(number, ...) peer_syscall(number)
+#define LINUX_SYSCALL4(number, ...) peer_syscall(number)
+#define LINUX_SYSCALL6(number, ...) peer_syscall(number)
+#define __simple_printf(...) printf(__VA_ARGS__)
+#define stream_tag(fd, ...) fprintf(stderr, __VA_ARGS__)
 #define __simple_fprintf(fd, ...) fprintf(stderr, __VA_ARGS__)
 #define DARLING_RING_TRANSPORT 1
 #define DARLING_GUEST_RECVSPIN 0
@@ -27,10 +32,32 @@ typedef uint32_t mach_port_name_t;
 static cached_self_port_t __task_self_port_cache = { CACHED_MACH_PORT_NULL };
 #include "mach-callers.inc"
 
+/* Explicitly absent loader services: these deny creation/adoption, never fake a
+ * successful service. The attached lane below is the sole transport under test. */
+int darling_vm_operation(const struct darling_vm_request* request,
+                        struct darling_vm_result* result) {
+    (void)request; (void)result;
+    abort(); /* These completion cases must not perform a VM upcall. */
+}
+void* __dserver_ring_lane_registry(void) { return NULL; }
+int __dserver_ring_lane_slots(void) { return 0; }
+uint32_t __dserver_op_ledger_limit(void) { return 0; }
+void* __dserver_process_control_page(void) { return NULL; }
+void* __dserver_process_control_page_existing(void) { return NULL; }
+int __dserver_fd_courier_socket(void) { return -1; }
+uint64_t __dserver_process_generation(void) { return 1; }
+int __dserver_ring_doorbell(int fd) { assert(fd == -1); return -1; }
+static unsigned courier_resets;
+void __dserver_fd_courier_reset(void) { ++courier_resets; }
+static gr_lane_page_t catalog;
+
 enum response { GOOD, WRONG_SEQ, WRONG_CALL, WRONG_SIZE, NO_REPLY, NEGATIVE_ERROR };
 static enum response response;
 static unsigned published, uds_calls;
+static unsigned unmaps, closes;
+static unsigned gettid_calls;
 static gr_lane_t *lane;
+static void* owned_mapping;
 static uint32_t reply_port = 0x123;
 
 /* These are the alternative UDS side effects. Replaying after publication is
@@ -45,7 +72,10 @@ int dserver_rpc_ring_attach(int fd, uint64_t size, uint32_t *reason, int *wake_f
 }
 
 static long peer_syscall(long number) {
-    if (number == __NR_gettid || number == __NR_getpid) return 42;
+    if (number == __NR_munmap) { ++unmaps; return 0; }
+    if (number == __NR_close) { ++closes; return 0; }
+    if (number == __NR_gettid) { ++gettid_calls; return 42; }
+    if (number == __NR_getpid) return 42;
     if (number == __NR_futex) return -EINTR; /* exhaust the production wait guard */
     if (number != __NR_write) return -ENOSYS;
     dserver_ring_slot_t *request = dserver_ring_consumer_begin(gr_c2s(lane), GR_SLOT_SIZE, GR_SLOT_COUNT);
@@ -79,14 +109,17 @@ static long peer_syscall(long number) {
 }
 
 static void setup(enum response mode) {
-    if (lane) free(lane->map);
-    memset(g_lanes, 0, sizeof(g_lanes));
-    lane = &g_lanes[0];
+    free(owned_mapping);
+    memset(&catalog, 0, sizeof(catalog));
+    g_lane_pages = g_lane_tail = &catalog;
+    g_lane_page_count = 1;
+    lane = &catalog.lanes[0];
     uint64_t span = sizeof(dserver_ring_t) + GR_SLOT_COUNT * GR_SLOT_SIZE;
     uint64_t c2s = (sizeof(dserver_ring_shm_t) + 63u) & ~63ull;
     uint64_t s2c = (c2s + span + 63u) & ~63ull;
     lane->size = (s2c + span + 63u) & ~63ull;
     lane->map = aligned_alloc(64, lane->size);
+    owned_mapping = lane->map;
     assert(lane->map != NULL);
     memset(lane->map, 0, lane->size);
     gr_cb(lane)->c2s_ring_off = c2s;
@@ -176,10 +209,39 @@ static void bsd_completion(void) {
     assert(code == KERN_FAILURE && published == 1); /* Mach remains positive. */
 }
 
+static void lane_lifecycle(void) {
+    setup(GOOD);
+    lane->generation = 17;
+    unsigned before = unmaps;
+    gr_release_lane(lane);
+    assert(lane->active == 0 && lane->owner_tid == 0 && lane->wake_fd == -1);
+    assert(lane->generation == 18 && unmaps == before + 1);
+    gr_lane_t* claimed = gr_claim_lane(42);
+    assert(claimed != NULL && claimed->active == 2 && claimed->wake_fd == -1);
+    claimed->active = 0;
+    setup(GOOD);
+    before = unmaps;
+    unsigned reset_before = courier_resets, close_before = closes;
+    __dserver_ring_postfork_reset();
+    assert(g_lane_pages == NULL && g_lane_tail == NULL && g_lane_page_count == 0);
+    assert(gr_find_lane(42) == NULL && g_postfork_child_pending);
+    assert(unmaps == before + 1 && courier_resets == reset_before + 1);
+    assert(closes == close_before); /* inherited numeric aliases are not closed */
+    /* An untouched catalog must also leave fd 0 and every unrelated fd alone. */
+    __dserver_ring_postfork_reset();
+    assert(g_lane_pages == NULL && unmaps == before + 1);
+    assert(courier_resets == reset_before + 2 && closes == close_before);
+}
+
 int main(void) {
+    /* The actual production helper must obtain the caller's Linux tid through
+     * the controlled syscall boundary, including before a lane is available. */
+    assert(thread_self_trap_caller_tid() == 42);
+    assert(gettid_calls == 1);
     port_callers();
     bsd_completion();
-    free(lane->map);
+    lane_lifecycle();
+    free(owned_mapping);
     puts("RING_COMPLETION_OK: published failures do not replay or expose reply garbage");
     return 0;
 }

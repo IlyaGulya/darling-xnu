@@ -531,7 +531,8 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
 	thread_t thread = mach_thread_self();
 	state_to_kernel(ctxt, &tstate, &fstate);
 
-	int ret = dserver_rpc_thread_suspended(&tstate, &fstate);
+	int ret = dserver_rpc_thread_suspended(
+		(uint64_t)(uintptr_t)&tstate, (uint64_t)(uintptr_t)&fstate);
 	if (ret < 0) {
 		__simple_printf("dserver_rpc_thread_suspended failed internally: %d", ret);
 		__simple_abort();
@@ -789,7 +790,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 		x86_float_state32_t fstate;
 #endif
 		state_to_kernel(ctxt, &tstate, &fstate);
-		ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
+		ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code,
+			(uint64_t)(uintptr_t)info->si_addr, (uint64_t)(uintptr_t)&tstate,
+			(uint64_t)(uintptr_t)&fstate, &bsd_signum);
 		if (ret < 0) {
 			__simple_printf("sigprocess failed internally while processing Linux signal %d: %d", linux_signum, ret);
 			__simple_abort();
